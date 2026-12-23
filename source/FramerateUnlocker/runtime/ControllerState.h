@@ -21,6 +21,8 @@ static constexpr uintptr_t CameraPacketStubOffset = 0x300;
 static constexpr uintptr_t PhysicsStubOffset = 0x500;
 static constexpr uintptr_t CpuTransformSourceStubOffset = 0x800;
 static constexpr uintptr_t CpuPaletteSourceStubOffset = 0xa00;
+static constexpr uintptr_t CpuTransformReadStubOffset = 0xc00;
+static constexpr uintptr_t CpuTransformReadStubStride = 0x20;
 
 // Keep the generated-stub data ABI offsets fixed; retired camera samples and
 // output slots leave reserved holes rather than shifting the live clock fields.
@@ -49,6 +51,9 @@ static uintptr_t g_physicsStub = 0;
 static uintptr_t g_cameraPacketStub = 0;
 static std::atomic<bool> g_controllerInstalled{false};
 static std::atomic<bool> g_cameraPacketInstalled{false};
+// QPC at each high-FPS entry to the game's render callback on the main thread: the render handoff
+// that ends one frame's main-thread work. TaskGate's load budget reads it.
+static std::atomic<int64_t> g_renderHandoffQpc{0};
 
 static uintptr_t g_renderNode = 0;
 static uintptr_t g_physicsNode = 0;

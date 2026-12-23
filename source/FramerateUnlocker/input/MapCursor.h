@@ -25,9 +25,17 @@ using MoveFn = float* (__fastcall*)(uintptr_t, float*, const float*, float);
 static MoveFn original = nullptr;
 static uintptr_t stubAllocation = 0;
 static bool installed = false;
+// The world map that last ran its cursor step, and when (QPC). The UI task's gate reads its
+// open flags while the step is recent.
+static std::atomic<uintptr_t> lastOwner{0};
+static std::atomic<int64_t> lastSeen{0};
 
 static float* __fastcall Move(uintptr_t owner, float* output, const float* stick, float seconds)
 {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    lastOwner.store(owner, std::memory_order_relaxed);
+    lastSeen.store(now.QuadPart, std::memory_order_relaxed);
     if (seconds == MapCursorMotion::ReferenceSeconds)
         return original(owner, output, stick, seconds);
     MapCursorMotion::Parameters parameters{};

@@ -41,6 +41,10 @@ static void Check()
     assert(VirtualProtect(memory+page,page,protectedOld,&protectedOld));
     { CpuArrayReadScope scope;assert(!ValidateCachedOwnershipDependencies(entry)); }
 #ifndef BENCH_SUBPATH_BASELINE
+    // The protection changes above can leave a page out of the working set. Its cold-page
+    // query certifies the whole region, and merged ranges let that certificate cover later
+    // pages too. Touch the pages so this check counts the batches it is about.
+    for(size_t offset=0;offset<131*page;offset+=page)memory[offset]=1;
     // Publication-wide prefetch batches across 130 distinct owners, including
     // duplicate pages. It never carries readability into the next publication.
     auto savedDiscovery=std::move(g_cpuDiscovery);g_cpuDiscovery.clear();

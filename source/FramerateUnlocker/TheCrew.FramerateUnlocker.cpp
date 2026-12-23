@@ -2,6 +2,7 @@
 // Internal state retains one translation unit; regression suites include this file.
 
 #include "runtime/Platform.h"
+#include "runtime/UnlockerCensus.h"
 #include "../shared/GameBuild.h"
 
 #include "presentation/InterpolationPolicy.h"
@@ -9,6 +10,7 @@
 #include "../shared/MenuSettings.h"
 
 #include "runtime/PluginState.h"
+#include "runtime/CpuAb.h"
 #include "clock/PresentationClock.h"
 #include "presentation/PresentationCallbacks.h"
 #include "presentation/history/PresentationHistoryState.h"
@@ -28,6 +30,7 @@
 #include "runtime/ControllerState.h"
 #include "../shared/NativeMemory.h"
 #include "../shared/NativeHookChain.h"
+#include "../shared/MenuActivity.h"
 #include "runtime/NetworkWorker.h"
 #include "hooks/X64Stubs.h"
 #include "runtime/StageResolver.h"
@@ -47,6 +50,14 @@
 #include "input/ManualShift.h"
 #include "presentation/RenderResponse.h"
 #include "presentation/DriverPose.h"
+#include "presentation/TrainMotion.h"
+#include "runtime/BatchBuild.h"
+#include "runtime/ViewResource.h"
+#include "runtime/RecordInit.h"
+#include "runtime/JobPools.h"
+#include "runtime/FieldCopy.h"
+#include "runtime/TaskGate.h"
+#include "runtime/MappedWriteProbe.h"
 #include "menu/FramerateMenu.h"
 #include "presentation/lighting/LightSourceInterpolation.h"
 

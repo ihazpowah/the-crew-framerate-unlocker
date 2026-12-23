@@ -1,11 +1,17 @@
 #pragma once
 
 // Exception-contained native memory access and callback replacement.
+// NATIVE_MEMORY_TOUCH(address, bytes): an optional observer of guarded reads, defined before this
+// header only by the framerate unlocker's census build (UnlockerCensus.h); otherwise no code.
+#ifndef NATIVE_MEMORY_TOUCH
+#define NATIVE_MEMORY_TOUCH(address, bytes) ((void)0)
+#endif
 namespace IntegratedController
 {
 template <typename T>
 static bool SafeRead(uintptr_t address, T* value)
 {
+    NATIVE_MEMORY_TOUCH(address, sizeof(T));
     __try
     {
         *value = *reinterpret_cast<const T*>(address);
@@ -20,6 +26,7 @@ static bool SafeRead(uintptr_t address, T* value)
 
 static bool SafeCopyFrom(uintptr_t address, void* destination, size_t size)
 {
+    NATIVE_MEMORY_TOUCH(address, size);
     __try
     {
         memcpy(destination, reinterpret_cast<const void*>(address), size);

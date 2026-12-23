@@ -34,6 +34,7 @@ following implementation headers from `presentation/cpu`, in this order:
 | CpuPoseEncoding.h | Native transform/wheel encoding and the portable interpolation codec. |
 | CpuModelBindings.h | Model, wheel, hierarchy and prop ownership discovery and binding indexes. |
 | CpuVehicleCapture.h | Bone palettes, mechanical bindings and vehicle-root capture/presentation. |
+| CpuRibbon.h | Navigation ribbon build tracking and private near-end vertex correction. |
 | CpuFrameCapture.h | Model evaluation and producer-joined immutable frame capture. |
 | CpuRenderDelivery.h | Native producer callbacks, publication, render scopes and private input delivery. |
 | CpuHookInstallation.h | Native signature validation and coordinated hook installation/rollback. |

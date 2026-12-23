@@ -14,7 +14,11 @@ static void RunControllerLoop()
         {
             lastResolveMs = nowMs;
             RefreshAddresses();
+            TaskGate::Maintain();
         }
+#ifdef THECREW_CPU_AB
+        TaskGate::PollAbControl();
+#endif
 
         GuardTargetFps();
         Sleep(10);

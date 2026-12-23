@@ -69,12 +69,13 @@ static bool CpuAppendMechanicalBindings(uintptr_t actor,uint64_t actorId,std::ve
             if (!CpuDiscoveryRead(record,&owner)) return false;
             if (!owner) return true; // The animated alternative uses actor palettes.
             if (!CpuDiscoveryRead(owner+0x28,&entry.packet) || !CpuDiscoveryRead(owner+0x30,&entry.transform)) return false;
-            const uintptr_t packet=CpuDiscoveryResource(GameBuild::At(g_gameModuleBase, 0x26da1c0),entry.packet,true);
+            // Packet and transform objects move between native writable tables;
+            // the walk depends only on liveness and the packet's transform field.
             uint64_t transform=~0ull;
-            if (!packet || !CpuDiscoveryRead(packet+0x18,&transform) || transform!=entry.transform ||
-                !CpuDiscoveryResource(GameBuild::At(g_gameModuleBase, 0x26db030),entry.transform,true)) return true;
-            const size_t found=g_cpuBindingIndex->Find(bindings,entry.transform,false);
-            if (found!=SIZE_MAX) return bindings[found].packet==entry.packet;
+            if (!CpuDiscoveryResourceRead(GameBuild::At(g_gameModuleBase, 0x26da1c0),entry.packet,true,0x18,&transform) || transform!=entry.transform ||
+                !CpuDiscoveryResourceLive(GameBuild::At(g_gameModuleBase, 0x26db030),entry.transform,true)) return true;
+            const size_t found=g_cpuBindingIndex->FindPacket(bindings,entry.packet);
+            if (found!=SIZE_MAX) return bindings[found].transform==entry.transform;
             // History includes the managed vehicle and native record/owner
             // identity; the independent full handle guards resource recycling.
             entry.poseIdentity=actorId;
@@ -135,29 +136,41 @@ static bool CpuVehicleModelBindings(uintptr_t actor,const VehicleLifetimeRecord&
     }
     return true;
 }
+// A model's managed identity alone survives detach/mode/body changes. Include
+// the admitted lifetime and complete packet identity.
+static void CpuStampPoseIdentities(std::vector<CpuModelBinding>& bindings,uint64_t identity,uint64_t revision)
+{
+    identity^=revision+0x9e3779b97f4a7c15ull+(identity<<6)+(identity>>2);
+    for (auto& entry:bindings)
+    {
+        entry.poseIdentity=identity;
+        for (uint64_t value:{uint64_t(entry.owner),entry.packet})
+            entry.poseIdentity^=value+0x9e3779b97f4a7c15ull+(entry.poseIdentity<<6)+(entry.poseIdentity>>2);
+    }
+}
 static bool CpuPropModelBindings(uintptr_t component,const PropLifetimeRecord& record,std::vector<CpuModelBinding>& bindings)
 {
     PropLifetimeRecord current; uint64_t identity=0;
     if (!CpuReadProp(component,&current,&identity) || current.actor!=record.actor ||
         current.actorId!=record.actorId || !CpuAppendModel(current.actor,bindings)) return false;
-    identity^=record.revision+0x9e3779b97f4a7c15ull+(identity<<6)+(identity>>2);
-    for (auto& entry:bindings)
-    {
-        // A model's managed identity alone survives detach/mode/body changes.
-        // Include the admitted physics lifetime and complete packet identity.
-        entry.poseIdentity=identity;
-        for (uint64_t value:{uint64_t(entry.owner),entry.packet})
-            entry.poseIdentity^=value+0x9e3779b97f4a7c15ull+(entry.poseIdentity<<6)+(entry.poseIdentity>>2);
-    }
+    CpuStampPoseIdentities(bindings,identity,record.revision);
+    return true;
+}
+static bool CpuCharacterModelBindings(uintptr_t actor,const CharacterLifetimeRecord& record,std::vector<CpuModelBinding>& bindings)
+{
+    uint64_t id=~0ull;
+    if (!CpuIndependentCharacter(actor,&id) || id!=record.actorId || !CpuAppendModel(actor,bindings)) return false;
+    CpuStampPoseIdentities(bindings,id,record.revision);
+    // Native skinning already advances at render cadence.
+    for (auto& entry:bindings) entry.characterRoot=true;
     return true;
 }
 
-static void CaptureCpuVehicleRoot(CpuPresentationSnapshot& frame,uintptr_t actor,uint64_t id)
+static bool ReadCpuActorRoot(uintptr_t actor,uint64_t id,CpuVehicleRootSample& root)
 {
-    CpuVehicleRootSample root;
     uint64_t current=~0ull;
     if (!SafeRead(actor+8,&current) || current!=id ||
-        !SafeCopyFrom(actor+0x240,root.native,sizeof(root.native))) return;
+        !SafeCopyFrom(actor+0x240,root.native,sizeof(root.native))) return false;
     root.world[15]=1;
     for (unsigned c=0;c<3;++c)
     {
@@ -165,10 +178,15 @@ static void CaptureCpuVehicleRoot(CpuPresentationSnapshot& frame,uintptr_t actor
         memcpy(root.world+3+c*4,root.native+0x10+c*4,4);
         for (unsigned a=0;a<3;++a) memcpy(root.world+c*4+a,root.native+0x20+a*16+c*4,4);
     }
-    if (!CameraRigidBasis(root.world) || !SafeRead(actor+8,&current) || current!=id) return;
+    if (!CameraRigidBasis(root.world) || !SafeRead(actor+8,&current) || current!=id) return false;
     root.actorId=id;
     memcpy(root.presented,root.world,sizeof(root.world));
-    frame.vehicleRoots.emplace(actor,root);
+    return true;
+}
+static void CaptureCpuVehicleRoot(CpuPresentationSnapshot& frame,uintptr_t actor,uint64_t id)
+{
+    CpuVehicleRootSample root;
+    if (ReadCpuActorRoot(actor,id,root)) frame.vehicleRoots.emplace(actor,root);
 }
 static void PresentCpuVehicleRoots(CpuPresentationSnapshot& frame,LONG64 tick,double end,double target,ULONGLONG now)
 {

@@ -24,9 +24,10 @@ static void CheckBindingsAndRegions()
 {
     std::vector<CpuModelBinding> entries{{11,7,99,false},{22,7,100,true}};
     CpuBindingIndex index;
-    assert(index.Find(entries,7,false)==0 && index.Find(entries,7,true)==1);
+    assert(index.FindPacket(entries,11)==0 && index.FindWheel(entries,7)==1);
     for(unsigned i=0;i<8192;++i) entries.push_back({uint64_t(i)+30,uint64_t(i)+8,99,false});
-    assert(index.Find(entries,8200,false)==SIZE_MAX && index.Find(entries,8199,false)==8193);
+    assert(index.FindPacket(entries,8222)==SIZE_MAX && index.FindPacket(entries,8221)==8193);
+    assert(index.FindPacket(entries,11)==0 && index.FindPacket(entries,22)==SIZE_MAX && index.FindWheel(entries,7)==1);
     alignas(16) uint8_t actor[0x1a0]{},graphics[0x70]{},a[0x20]{},b[0x20]{},oa[0x38]{},ob[0x38]{};
     const uintptr_t owner=uintptr_t(actor),g=uintptr_t(graphics);
     uintptr_t refs[]={uintptr_t(a),uintptr_t(b)};
@@ -36,7 +37,12 @@ static void CheckBindingsAndRegions()
     WritePtr(uintptr_t(a)+0x18,uintptr_t(oa));WritePtr(uintptr_t(b)+0x18,uintptr_t(ob));
     for(auto* bytes:{oa,ob}){WritePtr(uintptr_t(bytes)+0x28,11);WritePtr(uintptr_t(bytes)+0x30,7);}
     entries.clear();assert(CpuAppendModel(owner,entries) && entries.size()==1);
-    WritePtr(uintptr_t(ob)+0x28,12);entries.clear();assert(!CpuAppendModel(owner,entries));
+    WritePtr(uintptr_t(ob)+0x28,12);entries.clear();assert(CpuAppendModel(owner,entries) && entries.size()==2);
+    // Separate skin packets may share a transform; one packet cannot claim
+    // two different transform resources in the same ownership walk.
+    WritePtr(uintptr_t(ob)+0x28,11);WritePtr(uintptr_t(ob)+0x30,8);
+    entries.clear();assert(!CpuAppendModel(owner,entries));
+    WritePtr(uintptr_t(ob)+0x28,12);
     WritePtr(uintptr_t(ob)+0x30,8);entries.clear();assert(CpuAppendModel(owner,entries) && entries.size()==2);
     // Reuse requires exact dependency bytes, including in-place entry/owner
     // changes with unchanged arrays/counts. Changes rediscover in this capture.

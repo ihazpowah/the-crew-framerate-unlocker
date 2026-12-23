@@ -26,7 +26,51 @@ struct CpuReadabilityCache
         }
         return 0;
     }
+    // Certified ranges that touch or overlap become one range. Pages are certified one at a
+    // time, so without this a capture while driving holds hundreds of single pages, outgrows
+    // the inline array and allocates tree nodes on every capture. A union of certified ranges
+    // is still certified, and every cache still lives only for one capture scope.
     void Insert(uintptr_t begin,uintptr_t end)
+    {
+        if(!CpuAb::Enabled(CpuAb::MergedSpansBit)){InsertSeparate(begin,end);return;}
+        if(begin>=end)return;
+        if(tree.empty())
+        {
+            CpuReadabilitySpan* first=small.data();
+            CpuReadabilitySpan* stop=first+count;
+            CpuReadabilitySpan* it=std::upper_bound(first,stop,begin,
+                [](uintptr_t a,const CpuReadabilitySpan& r){return a<r.begin;});
+            if(it!=first && (it-1)->end>=begin){--it;it->end=(std::max)(it->end,end);}
+            else if(count<small.size())
+            {
+                std::move_backward(it,stop,stop+1);
+                *it={begin,end};++count;stop=first+count;
+            }
+            else
+            {
+                for(size_t i=0;i<count;++i)tree.emplace(small[i].begin,small[i].end);
+                InsertTree(begin,end);return;
+            }
+            CpuReadabilitySpan* next=it+1;
+            CpuReadabilitySpan* keep=next;
+            while(next!=stop && next->begin<=it->end){it->end=(std::max)(it->end,next->end);++next;}
+            if(next!=keep){std::move(next,stop,keep);count-=size_t(next-keep);}
+            last=*it;return;
+        }
+        InsertTree(begin,end);
+    }
+    void InsertTree(uintptr_t begin,uintptr_t end)
+    {
+        auto it=tree.upper_bound(begin);
+        if(it!=tree.begin() && std::prev(it)->second>=begin)
+        { it=std::prev(it);it->second=(std::max)(it->second,end); }
+        else it=tree.emplace_hint(it,begin,end);
+        for(auto next=std::next(it);next!=tree.end() && next->first<=it->second;)
+        { it->second=(std::max)(it->second,next->second);next=tree.erase(next); }
+        last={it->first,it->second};
+    }
+    // One entry per certified range, as before the merge.
+    void InsertSeparate(uintptr_t begin,uintptr_t end)
     {
         last={begin,end};
         if(tree.empty() && count<small.size())
@@ -80,7 +124,7 @@ static bool CpuColdPageReadable(uintptr_t page)
 #ifdef THECREW_PAGE_VALIDATION_TESTS
     ++g_cpuPageValidationTest.coldQueries;
 #endif
-    MEMORY_BASIC_INFORMATION region{};
+    UCENSUS_ADD(ColdQueries); MEMORY_BASIC_INFORMATION region{};
     if(!VirtualQuery(reinterpret_cast<const void*>(page),&region,sizeof(region)))return false;
     const uintptr_t base=uintptr_t(region.BaseAddress);
     if(region.RegionSize>UINTPTR_MAX-base || base>page)return false;
@@ -94,7 +138,7 @@ static bool CpuColdPageReadable(uintptr_t page)
 static bool CpuValidatePageBatch(PSAPI_WORKING_SET_EX_INFORMATION* pages,unsigned used,bool stopOnInvalid=true)
 {
     const size_t pageSize=CpuMemoryPageSize();
-    bool valid=true;
+    bool valid=true; UCENSUS_ADD(PageQueries); UCENSUS_ADD(PagesQueried,used);
 #ifdef THECREW_PAGE_VALIDATION_TESTS
         ++g_cpuPageValidationTest.queries;g_cpuPageValidationTest.pages+=used;
         const BOOL queried=!g_cpuPageValidationTest.failQuery &&
@@ -125,7 +169,7 @@ static bool CpuValidatePageBatch(PSAPI_WORKING_SET_EX_INFORMATION* pages,unsigne
 }
 static bool CpuArrayReadable(uintptr_t address,size_t count,size_t stride)
 {
-
+    UCENSUS_ADD(ArrayChecks); UCENSUS_ONLY(if(stride && count<=(UINTPTR_MAX-address)/stride)NATIVE_MEMORY_TOUCH(address,count*stride);)
     if(!count)return true;
     if(!address || !stride || count>(UINTPTR_MAX-address)/stride)return false;
     const uintptr_t end=address+count*stride;

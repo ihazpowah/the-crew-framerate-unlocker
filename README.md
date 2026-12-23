@@ -8,7 +8,7 @@ The project also builds independent intro-skipping and advanced-graphics plugins
 
 | Artifact | Purpose |
 | --- | --- |
-| TheCrew.FramerateUnlocker.asi | FPS selection, frame limiting, vehicle and camera interpolation, minimap presentation, lighting, flares and shadow-camera presentation. |
+| TheCrew.FramerateUnlocker.asi | FPS selection, frame limiting, vehicle, prop, train, pedestrian and camera motion, minimap and navigation-ribbon presentation, exhaust flames, smoke and spray, in-car displays, lighting, flares and shadow-camera presentation, and less CPU work per frame at high FPS. |
 | TheCrew.AdvancedGraphics.asi | Native, 2X and 4X shadow-map and cubemap resolution settings with Apply/discard. |
 | TheCrew.SkipIntro.asi | Startup movie and intro-screen skipping. |
 | xinput1_3.dll | XInput proxy that independently loads each optional ASI and forwards XInput calls. |
@@ -39,7 +39,8 @@ refresh ceiling independently of Unlimited's software cap.
 
 Apply saves the FPS selection in TheCrew.FramerateUnlocker.dat beside the ASI.
 Legacy FPS-only DAT files remain readable and upgrade on save without changing
-the stored FPS. Graphics settings use TheCrew.AdvancedGraphics.dat. Without
+the stored FPS. A DAT that cannot be read, or that a later version wrote, is never
+overwritten; Apply then does not save. Graphics settings use TheCrew.AdvancedGraphics.dat. Without
 saved settings, shadow resolution defaults to 4X and cubemap resolution to
 Native. Scaled sun-shadow maps are capped at 4096 per cascade; existing larger
 native maps are not reduced.

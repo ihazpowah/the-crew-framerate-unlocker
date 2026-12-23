@@ -14,8 +14,10 @@ using CpuVehicleCtorFn=uintptr_t(__fastcall*)(uintptr_t);
 using CpuVehicleDtorFn=void(__fastcall*)(uintptr_t);
 static CpuVehicleCtorFn g_cpuVehicleCtorOriginal=nullptr, g_cpuBodyGetterOriginal=nullptr;
 static CpuVehicleDtorFn g_cpuVehicleDtorOriginal=nullptr;
-static CpuVehicleDtorFn g_cpuPropActorDtorOriginal=nullptr,g_cpuPropComponentDtorOriginal=nullptr;
-static CpuVehicleDtorFn g_cpuTrafficLightDtorOriginal=nullptr,g_cpuRoadSignDtorOriginal=nullptr;
+static CpuVehicleDtorFn g_cpuActorDtorOriginal=nullptr,g_cpuPropComponentDtorOriginal=nullptr;
+static CpuProducerFn g_cpuCharacterProducerOriginal=nullptr;
+using CpuRibbonBuildFn=uintptr_t(__fastcall*)(uintptr_t,uintptr_t,uintptr_t,uintptr_t,uintptr_t);
+static CpuRibbonBuildFn g_cpuRibbonBuildOriginal=nullptr;
 static void __fastcall CpuPropProducerHook(uintptr_t component,float dt)
 {
     g_cpuPropProducerOriginal(component,dt);
@@ -24,10 +26,12 @@ static void __fastcall CpuPropProducerHook(uintptr_t component,float dt)
     // joined producers, never in this worker callback.
     try { PresentationLock lock(&g_presentationLock); CpuObserveProp(component); } catch (...) {}
 }
-static void __fastcall CpuPropActorDtorHook(uintptr_t actor)
+// Every admitted prop and character destructor tail-calls this shared destructor,
+// which deletes the components. Derived cleanup before it leaves capture's fields alone.
+static void __fastcall CpuActorDtorHook(uintptr_t actor)
 {
-    { PresentationLock lock(&g_presentationLock); CpuForgetPropActor(actor); }
-    g_cpuPropActorDtorOriginal(actor);
+    { PresentationLock lock(&g_presentationLock); CpuForgetPropActor(actor); CpuForgetCharacter(actor); }
+    g_cpuActorDtorOriginal(actor);
 }
 static void __fastcall CpuPropComponentDtorHook(uintptr_t component)
 {
@@ -39,15 +43,20 @@ static void __fastcall CpuPropComponentDtorHook(uintptr_t component)
     }
     g_cpuPropComponentDtorOriginal(component);
 }
-static void __fastcall CpuTrafficLightDtorHook(uintptr_t actor)
+static void __fastcall CpuCharacterProducerHook(uintptr_t component,float dt)
 {
-    { PresentationLock lock(&g_presentationLock); CpuForgetPropActor(actor); }
-    g_cpuTrafficLightDtorOriginal(actor);
+    g_cpuCharacterProducerOriginal(component,dt);
+    uintptr_t actor=0; uint64_t id=~0ull;
+    if (!CpuInterpolationEnabled() || !g_presentationActive.load() ||
+        !ReadNonNullPointer(component+0x18,&actor) || !CpuIndependentCharacter(actor,&id)) return;
+    try { PresentationLock lock(&g_presentationLock); CpuObserveCharacter(actor,id); } catch (...) {}
 }
-static void __fastcall CpuRoadSignDtorHook(uintptr_t actor)
+static uintptr_t __fastcall CpuRibbonBuildHook(uintptr_t ribbon,uintptr_t owner,uintptr_t segments,uintptr_t flags,uintptr_t extra)
 {
-    { PresentationLock lock(&g_presentationLock); CpuForgetPropActor(actor); }
-    g_cpuRoadSignDtorOriginal(actor);
+    const uintptr_t result=g_cpuRibbonBuildOriginal(ribbon,owner,segments,flags,extra);
+    if (CpuInterpolationEnabled() && g_presentationActive.load())
+    { PresentationLock lock(&g_presentationLock); CpuObserveRibbonBuild(ribbon,uint32_t(segments)); }
+    return result;
 }
 static uintptr_t __fastcall CpuVehicleCtorHook(uintptr_t actor)
 {
@@ -95,7 +104,7 @@ static uintptr_t __fastcall CpuBodyGetterHook(uintptr_t puzzle)
 
 static void __fastcall CpuProducerHook(uintptr_t component,float dt)
 {
-    g_cpuProducerOriginal(component,dt);
+    g_cpuProducerOriginal(component,dt); UCENSUS_ADD(ProducerCalls);
 
     uintptr_t actor=0, cached=0, table=0; uint64_t id=~0ull;
     if (ReadNonNullPointer(component+0x18,&actor) && ReadNonNullPointer(component+0x1bd0,&cached) && actor==cached &&
@@ -122,6 +131,7 @@ static void CaptureCpuPublication()
 {
     // Both branches at 0x3D0343/0x3D034A follow the producer join at
     // 0x3D0313. Renderer modes select different wrappers; cover both.
+    EndCpuFrameInputs();
     if (CpuInterpolationEnabled() && g_presentationActive.load() && g_callbackData)
     {
         try { CaptureCpuFrame(); }
@@ -209,54 +219,102 @@ static bool PrepareCpuShadowFrame(uintptr_t frame,uint8_t* frameCopy,uint8_t* ca
 
 using CpuReadFn=uintptr_t(__fastcall*)(uintptr_t,const uint64_t*);
 static CpuReadFn g_cpuTransformReadOriginal=nullptr;
+// The audited synchronous copies, as return addresses of their direct CALLs to the resource
+// read 0x17378B0. The game has 369 direct calls to it; only these may receive frame-owned
+// memory, so only these CALLs are redirected (each to its CpuTransformReadSite helper) and every
+// other caller runs the native read with no hook in its path.
+static constexpr uintptr_t CpuTransformReadSites[]={0x170039a,0x1700c4b,0x16f8170,0x16f8e3a,0x16dcfe1,0x16a67b7,0x16f9dbe};
 static uintptr_t CpuNativeRead(uintptr_t root,const uint64_t* handle)
 {
     return (g_cpuTransformReadOriginal ? g_cpuTransformReadOriginal :
         reinterpret_cast<CpuReadFn>(GameBuild::At(g_gameModuleBase, 0x17378b0)))(root,handle);
 }
+// Guarded in-place comparison of a native resource's full extent against its
+// captured bytes; any fault reports a mismatch.
+template<size_t Size,size_t Offset,size_t Bytes>
+static bool CpuNativeMatches(uintptr_t native,const void* captured)
+{
+    __try
+    {
+        (void)*reinterpret_cast<const volatile uint8_t*>(native);
+        (void)*reinterpret_cast<const volatile uint8_t*>(native+Size-1);
+        return memcmp(reinterpret_cast<const void*>(native+Offset),captured,Bytes)==0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
 static uintptr_t CpuSelectTransform(uintptr_t root,const uint64_t* handle,uintptr_t native)
 {
 
-    uint64_t value=0;
+    uint64_t value=0; UCENSUS_ADD(ProviderReads);
     if (!CpuFrameCurrent() ||
         !SafeRead(reinterpret_cast<uintptr_t>(handle),&value)) return native;
     if (root==GameBuild::At(g_gameModuleBase, CpuWheelRootRva))
     {
         const auto found=g_renderCpuSnapshot->byWheel.find(value);
-        if (found==g_renderCpuSnapshot->byWheel.end() || CpuResource(root,value,false)!=native) return native;
+        if (found==g_renderCpuSnapshot->byWheel.end()) return native;
         const auto& sample=g_renderCpuSnapshot->wheels[found->second];
-        CpuWheelResource confirm;
-        if (sample.blended && SafeCopyFrom(native,&confirm,sizeof(confirm)) &&
-            memcmp(&confirm,&sample.native,sizeof(confirm))==0)
+        if (sample.blended && CpuResource(root,value,false)==native &&
+            CpuNativeMatches<sizeof(CpuWheelResource),0,sizeof(CpuWheelResource)>(native,&sample.native))
             return reinterpret_cast<uintptr_t>(&sample.presented);
         return native;
     }
     if (root!=GameBuild::At(g_gameModuleBase, 0x26db030)) return native;
     const auto found=g_renderCpuSnapshot->byTransform.find(value);
-    if (found==g_renderCpuSnapshot->byTransform.end() || CpuResource(root,value,false)!=native) return native;
+    if (found==g_renderCpuSnapshot->byTransform.end()) return native;
     const auto& sample=g_renderCpuSnapshot->transforms[found->second];
-    NativeTransformResource confirm;
-    if (sample.blended && SafeCopyFrom(native,&confirm,sizeof(confirm)) &&
-        memcmp(confirm.matrix,sample.native.matrix,0x50)==0)
-        return reinterpret_cast<uintptr_t>(&sample.presented);
+    if (sample.blended && CpuResource(root,value,false)==native &&
+        CpuNativeMatches<sizeof(NativeTransformResource),offsetof(NativeTransformResource,matrix),0x50>(native,sample.native.matrix))
+    { UCENSUS_ADD(ProviderPrivate); return reinterpret_cast<uintptr_t>(&sample.presented); }
     return native;
 }
-static uintptr_t CpuReadForWriter(uintptr_t root,const uint64_t* handle,uintptr_t caller)
+// Guarded comparison of the leading vertices the private mesh leaves unchanged.
+static bool CpuRibbonNativeMatches(uintptr_t native,const CpuRibbonVertex* presented,size_t count)
+{
+    __try { return !memcmp(reinterpret_cast<const void*>(native),presented,count*sizeof(CpuRibbonVertex)); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+static uintptr_t CpuSelectRibbon(uintptr_t root,const uint64_t* handle,uintptr_t native)
+{
+    uint64_t value=0;
+    if (!CpuFrameCurrent() || !SafeRead(reinterpret_cast<uintptr_t>(handle),&value)) return native;
+    for (const auto& sample:g_renderCpuSnapshot->ribbons)
+    {
+        if (sample.handle!=value) continue;
+        uintptr_t vertices=0; uint32_t count=0;
+        if (sample.object!=native || CpuResource(root,value,false)!=native ||
+            !SafeRead(native+8,&vertices) || vertices!=sample.vertices || !SafeRead(native+0x10,&count) || count!=sample.count ||
+            !CpuRibbonNativeMatches(vertices,g_renderCpuSnapshot->ribbonVertices.data()+sample.offset,sample.unchanged)) return native;
+        return reinterpret_cast<uintptr_t>(sample.mesh);
+    }
+    return native;
+}
+static uintptr_t CpuReadForCanonicalCaller(uintptr_t root,const uint64_t* handle,uintptr_t canonical)
 {
     const uintptr_t native=CpuNativeRead(root,handle);
     // Audited synchronous copies only. Other resolver callers may retain the
     // native resource pointer, so they must never receive frame-owned memory.
-    switch (GameBuild::Canonical(caller-g_gameModuleBase))
+    switch (canonical)
     {
     case 0x170039a: case 0x1700c4b: case 0x16f8170: case 0x16f8e3a: case 0x16dcfe1:
         return root==GameBuild::At(g_gameModuleBase, 0x26db030) ? CpuSelectTransform(root,handle,native) : native;
     case 0x16a67b7:
         return root==GameBuild::At(g_gameModuleBase, CpuWheelRootRva) ? CpuSelectTransform(root,handle,native) : native;
+    case 0x16f9dbe:
+        return root==GameBuild::At(g_gameModuleBase, CpuRibbonRootRva) ? CpuSelectRibbon(root,handle,native) : native;
     default: return native;
     }
 }
-static uintptr_t __fastcall CpuTransformReadHook(uintptr_t root,const uint64_t* handle)
-{ return CpuReadForWriter(root,handle,reinterpret_cast<uintptr_t>(_ReturnAddress())); }
+static uintptr_t CpuReadForWriter(uintptr_t root,const uint64_t* handle,uintptr_t caller)
+{ return CpuReadForCanonicalCaller(root,handle,GameBuild::Canonical(caller-g_gameModuleBase)); }
+// Entered from each audited CALL's stub, which names the site.
+template <size_t Site>
+static uintptr_t __fastcall CpuTransformReadSite(uintptr_t root,const uint64_t* handle)
+{ return CpuReadForCanonicalCaller(root,handle,CpuTransformReadSites[Site]); }
+template <size_t... Sites>
+static constexpr std::array<CpuReadFn,sizeof...(Sites)> MakeCpuTransformReadSites(std::index_sequence<Sites...>)
+{ return {&CpuTransformReadSite<Sites>...}; }
+static const std::array<CpuReadFn,std::size(CpuTransformReadSites)> g_cpuTransformReadSiteHelpers=
+    MakeCpuTransformReadSites(std::make_index_sequence<std::size(CpuTransformReadSites)>{});
 extern "C" uintptr_t WINAPI ResolveCpuTransformSource(uintptr_t root,const uint64_t* handle,uintptr_t outer)
 {
     const uintptr_t native=CpuNativeRead(root,handle);
@@ -287,29 +345,35 @@ extern "C" uintptr_t WINAPI ResolveCpuPaletteSource(uintptr_t root,const uint64_
     input=confirm; input.matrices=reinterpret_cast<uintptr_t>(sample.presented.data());
     return reinterpret_cast<uintptr_t>(&input);
 }
-static void CpuCameraBody(uintptr_t packet,uintptr_t camera,const float* viewport,float aspectScale)
+static bool PrepareCpuCameraPacket(uintptr_t packet,uint8_t* copy)
 {
-    alignas(16) uint8_t copy[0x60];
-    if (CpuFrameCurrent() && g_renderCpuSnapshot->camera.owner &&
-        CpuResource(GameBuild::At(g_gameModuleBase, NativeCameraResourceRootRva),g_renderCpuSnapshot->camera.handle,false)==packet &&
-        SafeCopyFrom(packet,copy,sizeof(copy)) &&
-        memcmp(copy+0x10,&g_renderCpuSnapshot->nativeCamera,sizeof(NativeCameraPose))==0)
+    if (!CpuInterpolationEnabled() || !g_presentationActive.load()) return false;
+    PresentationLock lock(&g_presentationLock);
+    // The main-view camera is built on the producer thread after publication,
+    // before renderer snapshot latching. Keep an already latched frame;
+    // otherwise admit only the current, fully published camera.
+    const bool latched=g_inCpuRenderScope && bool(g_renderCpuSnapshot);
+    const auto frame=latched ? g_renderCpuSnapshot : g_pendingCpuSnapshot;
+    if (!frame || frame->epoch!=g_cpuPresentationEpoch.load() || !frame->camera.owner ||
+        !frame->cameraBlended || !NativeCameraPoseValid(frame->presentedCamera)) return false;
+    LONG64 generation=-1;
+    if (!latched)
     {
-        const auto frame=g_renderCpuSnapshot;
-        const auto& presented=frame->cameraBlended ? frame->presentedCamera : frame->nativeCamera;
-        if (frame->cameraBlended)
-        {
-            memcpy(copy+0x10,&presented,sizeof(NativeCameraPose));
-            g_cpuCameraOriginal(reinterpret_cast<uintptr_t>(copy),camera,viewport,aspectScale);
-        }
-        else g_cpuCameraOriginal(packet,camera,viewport,aspectScale);
-
+        uint64_t handle=~0ull;
+        if (!g_callbackData || frame->generation!=(generation=ReadI64(g_callbackData+DataFrameGenerationOffset)) ||
+            !CpuPublishedFrameMatches(*frame) ||
+            !SafeRead(frame->camera.owner+0x60,&handle) || handle!=frame->camera.handle) return false;
     }
-    else g_cpuCameraOriginal(packet,camera,viewport,aspectScale);
+    if (CpuResource(GameBuild::At(g_gameModuleBase,NativeCameraResourceRootRva),frame->camera.handle,false)!=packet ||
+        !SafeCopyFrom(packet,copy,0x60) ||
+        memcmp(copy+0x10,&frame->nativeCamera,sizeof(NativeCameraPose)) ||
+        (!latched && generation!=ReadI64(g_callbackData+DataFrameGenerationOffset))) return false;
+    memcpy(copy+0x10,&frame->presentedCamera,sizeof(NativeCameraPose));
+    return true;
 }
-
 static void __fastcall CpuCameraHook(uintptr_t packet,uintptr_t camera,const float* viewport,float aspectScale)
 {
-
-    CpuCameraBody(packet,camera,viewport,aspectScale);
+    alignas(16) uint8_t copy[0x60];
+    const uintptr_t input=PrepareCpuCameraPacket(packet,copy) ? reinterpret_cast<uintptr_t>(copy) : packet;
+    g_cpuCameraOriginal(input,camera,viewport,aspectScale);
 }

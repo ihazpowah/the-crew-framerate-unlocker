@@ -62,7 +62,14 @@ static NativeCameraPose WorldMatrixToCameraPose(const NativeCameraPose& native, 
     pose.rotation[0] = q.X; pose.rotation[1] = q.Y;
     pose.rotation[2] = q.Z; pose.rotation[3] = q.W;
     for (int axis = 0; axis < 3; ++axis)
-        pose.low[axis] = float(WorldMatrixPosition(world, axis) - native.high[axis]);
+    {
+        // Native frustum construction copies high XYZ without the residual.
+        // Keep high at the presented position's nearest float; putting the
+        // entire render correction in low leaves visibility at the native pose.
+        const double position = WorldMatrixPosition(world, axis);
+        pose.high[axis] = float(position);
+        pose.low[axis] = float(position - double(pose.high[axis]));
+    }
     return pose;
 }
 

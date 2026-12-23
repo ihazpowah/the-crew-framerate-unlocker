@@ -56,6 +56,20 @@ struct CpuOwnedPoseCodec {
     static void Blend(float* out,const float* previous,const float* current,double alpha,unsigned family,AffineBasisCache& cache)
     { InterpolateWorldMatrix(out,previous,current,alpha,nullptr,family,nullptr,&cache); }
 };
+// Whether two native transforms carry the same matrix and low position bytes (0x50 bytes).
+static bool CpuSameNativePose(const NativeTransformResource& a,const NativeTransformResource& b)
+{
+    const auto* x=reinterpret_cast<const uint8_t*>(a.matrix); const auto* y=reinterpret_cast<const uint8_t*>(b.matrix); int same=0xffff;
+    for (int i=0;i<0x50;i+=16) same&=_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x+i)),_mm_loadu_si128(reinterpret_cast<const __m128i*>(y+i))));
+    return same==0xffff;
+}
+// ObserveAndEvaluate's result for an observation that changes nothing (same tick, same
+// pose as the current endpoint): whether target lies within the endpoints' time range.
+static bool CpuEndpointsCover(const CpuPoseHistory& history,double target)
+{
+    return !(history.previousTick<0 || !(history.timeSeconds>history.previousTimeSeconds) ||
+        target<history.previousTimeSeconds-TheCrewInterpolationPolicy::endpointEpsilonSeconds || target>history.timeSeconds+TheCrewInterpolationPolicy::endpointEpsilonSeconds);
+}
 static bool CpuInterpolate(CpuPoseHistory& history,uint64_t identity,const float* native,
     LONG64 tick,double timeSeconds,double target,float* output,unsigned basisFamily)
 {

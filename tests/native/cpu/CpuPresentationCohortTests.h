@@ -18,10 +18,21 @@ static void Check()
     const auto publish=[&](LONG64 generation,LONG64 tick)
     {
         CpuInterpolationTests::Clock(generation,tick,.5);
+        WriteI64(g_callbackData+DataPublishedGenerationOffset,generation);
+        assert(RefreshCpuFrameInputsForProduction());
+        const auto input=CpuFrameForPhase(CpuFramePhase::ProducerInputs);
+        assert(input && input->generation==generation && input->clock.tick==tick && input->clock.previousTick==tick-1);
+        assert(input->transforms.empty() && input->palettes.empty() && input->wheels.empty() && !input->camera.owner);
+        EndCpuFrameInputs();
+        assert(!CpuFrameForPhase(CpuFramePhase::ProducerInputs));
         CaptureCpuFrame();
         assert(g_pendingCpuSnapshot && g_pendingCpuSnapshot->transforms.empty() && g_pendingCpuSnapshot->wheels.empty() &&
             g_pendingCpuSnapshot->palettes.empty() && !g_pendingCpuSnapshot->camera.owner);
         assert(g_presentationCohort.generation==generation && g_presentationCohort.tick==tick);
+        assert(g_pendingCpuSnapshot->clock.generation==input->clock.generation &&
+            g_pendingCpuSnapshot->clock.timeSeconds==input->clock.timeSeconds &&
+            g_pendingCpuSnapshot->clock.intervalEndSeconds==input->clock.intervalEndSeconds &&
+            g_pendingCpuSnapshot->clock.stepSeconds==input->clock.stepSeconds);
     };
     const auto observe=[&](LONG64 generation,LONG64 tick,float x,bool includeLight)
     {

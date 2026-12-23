@@ -5,16 +5,48 @@ using CpuTouchFn=uintptr_t(__fastcall*)(uintptr_t,const uint64_t*,bool);
 static CpuTouchFn g_cpuTouch=nullptr;
 static CpuTouchFn g_cpuPaletteTouch=nullptr;
 static CpuTouchFn g_cpuWheelTouch=nullptr;
-struct CpuModelBinding { uint64_t packet,transform,poseIdentity; bool wheel=false; uintptr_t owner=0; CpuHistoryOwner lifetime; };
+struct CpuModelBinding { uint64_t packet,transform,poseIdentity; bool wheel=false; uintptr_t owner=0; CpuHistoryOwner lifetime; uintptr_t wheelActor=0; bool characterRoot=false; };
 #include "../CpuOwnershipDiscovery.h"
+// Native street lights/signs own physics and graphics directly without a
+// BindingComponent. Only these concrete types admit this layout.
+static bool CpuBindinglessPropType(uintptr_t table)
+{
+    switch (GameBuild::Canonical(table-g_gameModuleBase))
+    {
+    case 0x209ff40: // TrafficLightOldSchool
+    case 0x2114a90: // RoadSignCityLane
+    case 0x2114460: // RoadSignAllMiles
+    case 0x2114880: // RoadSignCountryBeforeExit
+    case 0x2114670: // RoadSignCountryOnExit
+    case 0x2113e30: // RoadSignDirection
+    case 0x2114250: // RoadSignFreewayBeforeExit
+    case 0x2114040: // RoadSignFreewayOnExit
+    case 0x20d7e00: // RoadSignRoadID
+        return true;
+    default: return false;
+    }
+}
+static bool CpuPropType(uintptr_t table)
+{
+    switch (GameBuild::Canonical(table-g_gameModuleBase))
+    {
+    case 0x20aa870: // RigidBodyMI
+    case 0x20baf60: // RigidBody
+    case 0x20665d0: // ParkedCarMI
+    case 0x2117610: // WreckedCar
+    case 0x20d9820: // SpeedCam
+    case 0x2105b90: // MinimapRigidBody
+        return true;
+    default: return CpuBindinglessPropType(table);
+    }
+}
 static bool CpuReadProp(uintptr_t component,PropLifetimeRecord* out,uint64_t* sourceIdentity=nullptr)
 {
     uintptr_t table=0,actorTable=0,actor=0,cached=0,binding=0,graphics=0,parent=0,self=0,parts=0,components=0;
     uint64_t id=~0ull; unsigned mode=~0u,count=0,componentCount=0;
     if (!CpuDiscoveryPtr(component,&table) || table!=GameBuild::At(g_gameModuleBase, 0x20459e0) ||
         !CpuDiscoveryPtr(component+0x18,&actor) || !CpuDiscoveryPtr(component+0xf8,&cached) || cached!=actor ||
-        !CpuDiscoveryPtr(actor,&actorTable) || (actorTable!=GameBuild::At(g_gameModuleBase, 0x20aa870) && actorTable!=GameBuild::At(g_gameModuleBase, 0x20baf60) &&
-            actorTable!=GameBuild::At(g_gameModuleBase, 0x209ff40) && actorTable!=GameBuild::At(g_gameModuleBase, 0x2114a90)) ||
+        !CpuDiscoveryPtr(actor,&actorTable) || !CpuPropType(actorTable) ||
         !CpuDiscoveryRead(actor+8,&id) || id==~0ull ||
         !CpuDiscoveryRead(component+0x108,&mode) || mode!=0 ||
         !CpuDiscoveryRead(actor+0x188,&binding) ||
@@ -32,9 +64,7 @@ static bool CpuReadProp(uintptr_t component,PropLifetimeRecord* out,uint64_t* so
             !CpuDiscoveryPtr(binding+0x18,&parent) || parent!=actor ||
             !CpuDiscoveryPtr(binding+0xa0,&self) || self!=actor || !CpuDiscoveryRead(binding+0xa8,&parent) || parent) return false;
     }
-    // Native street lights/signs own physics and graphics directly without a
-    // BindingComponent. Only the two audited concrete types admit this layout.
-    else if (actorTable!=GameBuild::At(g_gameModuleBase, 0x209ff40) && actorTable!=GameBuild::At(g_gameModuleBase, 0x2114a90)) return false;
+    else if (!CpuBindinglessPropType(actorTable)) return false;
     bool owned=false;
     for (unsigned i=0;i<componentCount;++i)
     { uintptr_t value=0; if (!CpuDiscoveryPtr(components+size_t(i)*8,&value)) return false; owned|=value==component; }
@@ -70,9 +100,7 @@ static void CpuObserveProp(uintptr_t component) // g_presentationLock
             ReadNonNullPointer(component+0x18,&actor) && actor==known->second.actor &&
             ReadNonNullPointer(component+0xf8,&cached) && cached==actor &&
             SafeRead(actor+8,&id) && id==known->second.actorId &&
-            SafeRead(component+0x108,&mode) && mode==0 && ReadNonNullPointer(actor,&actorTable) &&
-            (actorTable==GameBuild::At(g_gameModuleBase, 0x20aa870) || actorTable==GameBuild::At(g_gameModuleBase, 0x20baf60) ||
-                actorTable==GameBuild::At(g_gameModuleBase, 0x209ff40) || actorTable==GameBuild::At(g_gameModuleBase, 0x2114a90)) &&
+            SafeRead(component+0x108,&mode) && mode==0 && ReadNonNullPointer(actor,&actorTable) && CpuPropType(actorTable) &&
             ReadNonNullPointer(actor+0x190,&graphics) && ReadNonNullPointer(component+0x100,&cached) && cached==graphics &&
             ReadNonNullPointer(graphics,&table) && table==GameBuild::At(g_gameModuleBase, 0x1ff24a0) &&
             ReadNonNullPointer(graphics+0x18,&parent) && parent==actor &&
@@ -85,7 +113,7 @@ static void CpuObserveProp(uintptr_t component) // g_presentationLock
                     ReadNonNullPointer(binding+0xa0,&cached) && cached==actor &&
                     SafeRead(binding+0xa8,&parent) && !parent)return;
             }
-            else if(actorTable==GameBuild::At(g_gameModuleBase, 0x209ff40) || actorTable==GameBuild::At(g_gameModuleBase, 0x2114a90))return;
+            else if(CpuBindinglessPropType(actorTable))return;
         }
     }
     PropLifetimeRecord current;
@@ -104,6 +132,33 @@ static void CpuForgetPropActor(uintptr_t actor) // g_presentationLock, before na
             it=g_propLifetimes.erase(it);
         }
         else ++it;
+}
+// Standalone characters advance their root on physics ticks; attached drivers
+// belong to their vehicle's hierarchy.
+static bool CpuIndependentCharacter(uintptr_t actor,uint64_t* identity)
+{
+    uintptr_t table=0,graphics=0,binding=0,self=0,parent=0; unsigned state=~0u;
+    if (!CpuDiscoveryPtr(actor,&table) || table!=GameBuild::At(g_gameModuleBase, 0x2097be0) ||
+        !CpuDiscoveryRead(actor+8,identity) || *identity==~0ull ||
+        !CpuDiscoveryRead(actor+0x3e0,&state) || state!=3 ||
+        !CpuDiscoveryPtr(actor+0x190,&graphics) || !CpuDiscoveryPtr(graphics,&table) || table!=GameBuild::At(g_gameModuleBase, 0x1ff24a0) ||
+        !CpuDiscoveryRead(actor+0x188,&binding)) return false;
+    return !binding || (CpuDiscoveryPtr(binding,&table) && table==GameBuild::At(g_gameModuleBase, 0x205db40) &&
+        CpuDiscoveryPtr(binding+0xa0,&self) && self==actor && CpuDiscoveryRead(binding+0xa8,&parent) && !parent);
+}
+static void CpuObserveCharacter(uintptr_t actor,uint64_t id) // g_presentationLock
+{
+    auto& record=g_characterLifetimes[actor];
+    if (record.actorId==id) return;
+    if (record.actorId!=~0ull) CpuRetireOwner({actor,0,record.actorId});
+    record={id,++g_cpuPropRevision};
+}
+static void CpuForgetCharacter(uintptr_t actor) // g_presentationLock, before native actor teardown
+{
+    const auto found=g_characterLifetimes.find(actor);
+    if (found==g_characterLifetimes.end()) return;
+    CpuRetireOwner({actor,0,found->second.actorId});
+    g_characterLifetimes.erase(found);
 }
 // One index per ownership walk; append helpers share it across descendants.
 // Standalone helper callers get the same guard through a local outer scope.
@@ -144,9 +199,14 @@ public:
 struct CpuBindingIndex
 {
     const std::vector<CpuModelBinding>* output=nullptr;
-    CpuHandleIndex transforms,wheels;
+    CpuHandleIndex packets,wheels;
     size_t indexed=0;
-    void Clear() { output=nullptr; indexed=0; transforms.Clear(); wheels.Clear(); }
+    void Clear() { output=nullptr; indexed=0; packets.Clear(); wheels.Clear(); }
+    size_t FindPacket(const std::vector<CpuModelBinding>& entries,uint64_t packet)
+    { return Find(entries,packet,false); }
+    size_t FindWheel(const std::vector<CpuModelBinding>& entries,uint64_t transform)
+    { return Find(entries,transform,true); }
+private:
     __forceinline size_t Find(const std::vector<CpuModelBinding>& entries,uint64_t handle,bool wheel)
     {
         // Tiny ownership lists are cheaper to scan than to build an index.
@@ -154,7 +214,7 @@ struct CpuBindingIndex
         if(entries.size()<=64)
         {
             for(size_t i=0;i<entries.size();++i)
-                if(entries[i].wheel==wheel && entries[i].transform==handle)return i;
+                if(entries[i].wheel==wheel && (wheel ? entries[i].transform : entries[i].packet)==handle)return i;
             return SIZE_MAX;
         }
         return FindLarge(entries,handle,wheel);
@@ -164,8 +224,12 @@ struct CpuBindingIndex
         if (output && (output!=&entries || indexed>entries.size())) Clear();
         output=&entries;
         while (indexed<entries.size())
-        { const auto& e=entries[indexed]; (e.wheel ? wheels : transforms).Insert(e.transform,indexed++); }
-        return (wheel ? wheels : transforms).Find(handle);
+        {
+            const auto& e=entries[indexed];
+            (e.wheel ? wheels : packets).Insert(e.wheel ? e.transform : e.packet,indexed);
+            ++indexed;
+        }
+        return (wheel ? wheels : packets).Find(handle);
     }
 };
 static thread_local CpuBindingIndex* g_cpuBindingIndex=nullptr;
@@ -194,9 +258,9 @@ static bool CpuAppendWheel(uintptr_t actor,std::vector<CpuModelBinding>& output)
             !CpuDiscoveryPtr(component+0x1c0,&cached) || cached!=actor ||
             !CpuDiscoveryPtr(component+0x30,&owner) || !CpuDiscoveryRead(owner+0x20,&handle)) continue;
         if (uint32_t(handle)==UINT32_MAX) continue;
-        const size_t found=g_cpuBindingIndex->Find(output,handle,true);
+        const size_t found=g_cpuBindingIndex->FindWheel(output,handle);
         if (found!=SIZE_MAX && output[found].poseIdentity!=id) return false;
-        if (found==SIZE_MAX) output.push_back({~0ull,handle,id,true});
+        if (found==SIZE_MAX) { output.push_back({~0ull,handle,id,true}); output.back().wheelActor=actor; }
     }
     return true;
 }
@@ -226,8 +290,11 @@ static bool CpuAppendModel(uintptr_t model,std::vector<CpuModelBinding>& output,
         binding.owner=owner;
         if (!CpuDiscoveryRead(owner+0x28,&binding.packet) || !CpuDiscoveryRead(owner+0x30,&binding.transform)) return false;
         binding.poseIdentity=id;
-        const size_t found=g_cpuBindingIndex->Find(output,binding.transform,false);
-        if (found!=SIZE_MAX && (output[found].packet!=binding.packet || output[found].poseIdentity!=id)) return false;
+        // Skinned outfit/POV parts may share a world transform while retaining
+        // separate render packets and bone palettes. Packet identity owns the
+        // palette; a shared transform is not an ownership conflict.
+        const size_t found=g_cpuBindingIndex->FindPacket(output,binding.packet);
+        if (found!=SIZE_MAX && (output[found].transform!=binding.transform || output[found].poseIdentity!=id)) return false;
         if (found==SIZE_MAX) output.push_back(binding);
     }
     return true;

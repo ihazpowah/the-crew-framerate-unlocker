@@ -8,6 +8,12 @@ namespace IntegratedController
 // and player reference are published here for the real render frame.
 extern "C" void WINAPI PublishRenderFrameState()
 {
+    {
+        // The render handoff, for TaskGate's load budget.
+        LARGE_INTEGER handoff;
+        QueryPerformanceCounter(&handoff);
+        g_renderHandoffQpc.store(handoff.QuadPart, std::memory_order_relaxed);
+    }
 
     if (!g_highFpsPresentationEnabled.load(std::memory_order_acquire))
         return;

@@ -24,7 +24,7 @@ static VehicleLifetimeRecord* CpuRememberVehicle(uintptr_t actor,uint64_t id) //
     { CpuRetireOwner({actor,0,record.actorId}); record={}; }
     record.actorId=id; return &record;
 }
-static void CpuBootstrapVehicles() // g_presentationLock, after producer join
+static void CpuBootstrapVehicles() // g_presentationLock; producer inputs or joined presentation
 {
     uintptr_t manager=0, registry=0, sentinel=0, node=0;
     uint64_t count=0;
@@ -55,7 +55,7 @@ static void CpuBootstrapVehicles() // g_presentationLock, after producer join
 static void ResetCpuInterpolation()
 {
     g_cpuPresentationEpoch.fetch_add(1,std::memory_order_acq_rel);
-    g_pendingCpuSnapshot.reset(); g_selectedVehicleBinding={}; g_cpuCamera={};
+    g_pendingCpuSnapshot.reset(); g_cpuProducerInputs.reset(); g_selectedVehicleBinding={}; g_cpuCamera={};
     g_cpuVehicleRootHistory.clear(); g_cpuTransformHistory.clear(); g_cpuPaletteHistory.clear(); g_cpuWheelHistory.clear(); g_cpuCameraHistory={}; g_cpuTickStepSeconds=0;
     g_cpuHistoryTick=-1; g_cpuHistoryMilliseconds=0;
 }
@@ -68,18 +68,29 @@ static void ObserveCpuCameraPacket(uintptr_t owner,uintptr_t source,uint64_t res
 
 // Both tables contain an object pointer array and an independent generation
 // array. A slot index alone must never admit a recycled native resource.
+// One exception scope covers the ordered walk; any fault rejects the handle.
 static uintptr_t CpuResource(uintptr_t root,uint64_t handle,bool writable)
 {
-
-    uintptr_t table=0, entries=0, generations=0, object=0;
-    uint32_t count=0, generation=0;
+    UCENSUS_ADD(ResourceCalls);
     const uint32_t index=uint32_t(handle);
-    if (index==UINT32_MAX || !ReadNonNullPointer(root+(writable?0x10:0x18),&table) ||
-        !ReadNonNullPointer(table,&entries) || !SafeRead(table+8,&count) || index>=count ||
-        !ReadNonNullPointer(table+0x10,&generations) ||
-        !SafeRead(generations+size_t(index)*4,&generation) || generation!=uint32_t(handle>>32) ||
-        !ReadNonNullPointer(entries+size_t(index)*8,&object)) return 0;
-    return object;
+    if (index==UINT32_MAX) return 0;
+    UCENSUS_ONLY(if (UnlockerCensus::tracking)
+    {   __try
+        {   NATIVE_MEMORY_TOUCH(root+(writable?0x10:0x18),8); const uintptr_t t=*reinterpret_cast<const volatile uintptr_t*>(root+(writable?0x10:0x18));
+            if (t) { NATIVE_MEMORY_TOUCH(t,0x18); NATIVE_MEMORY_TOUCH(*reinterpret_cast<const volatile uintptr_t*>(t)+size_t(index)*8,8);
+                     NATIVE_MEMORY_TOUCH(*reinterpret_cast<const volatile uintptr_t*>(t+0x10)+size_t(index)*4,4); } }
+        __except (EXCEPTION_EXECUTE_HANDLER) {} })
+    __try
+    {
+        const uintptr_t table=*reinterpret_cast<const volatile uintptr_t*>(root+(writable?0x10:0x18));
+        if (!table) return 0;
+        const uintptr_t entries=*reinterpret_cast<const volatile uintptr_t*>(table);
+        if (!entries || index>=*reinterpret_cast<const volatile uint32_t*>(table+8)) return 0;
+        const uintptr_t generations=*reinterpret_cast<const volatile uintptr_t*>(table+0x10);
+        if (!generations || *reinterpret_cast<const volatile uint32_t*>(generations+size_t(index)*4)!=uint32_t(handle>>32)) return 0;
+        return *reinterpret_cast<const volatile uintptr_t*>(entries+size_t(index)*8);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 enum class CpuSlotState { Unknown,Live,Retired };
 static CpuSlotState CpuHistorySlotState(uintptr_t table,uint64_t handle)
@@ -133,7 +144,7 @@ static bool CpuPublishedFrameMatches(const CpuPresentationSnapshot& frame)
         (!frame.camera.owner || (ReadNonNullPointer(GameBuild::At(g_gameModuleBase, NativeCameraResourceRootRva)+0x18,&camera) && camera==frame.cameraTable)) &&
         (frame.wheels.empty() || (ReadNonNullPointer(GameBuild::At(g_gameModuleBase, CpuWheelRootRva)+0x18,&wheels) && wheels==frame.wheelTable));
 }
-static uintptr_t ReadSelectedVehiclePhysics()
+static uintptr_t ScanSelectedVehiclePhysics()
 {
     uintptr_t array=0, selected=0;
     int count=0;
@@ -149,6 +160,24 @@ static uintptr_t ReadSelectedVehiclePhysics()
         selected=entity;
     }
     return selected;
+}
+// Every vehicle's producer call asks which vehicle is selected, and the answer is the same for
+// all of them in one frame: a scan of the subsystem's vehicle array plus a memory query, about
+// 0.03 ms per frame while driving. Reuse the answer within one render generation; a frame is
+// far shorter than the 2 ms limit, which only bounds reuse while the generation stands still.
+struct SelectedVehicleMemo { LONG64 generation=LLONG_MIN; uintptr_t subsystem=0; uintptr_t physics=0; int64_t at=0; };
+static thread_local SelectedVehicleMemo g_selectedVehicleMemo;
+static uintptr_t ReadSelectedVehiclePhysics()
+{
+    if (!g_callbackData || !CpuAb::Enabled(CpuAb::SelectedVehicleBit)) return ScanSelectedVehiclePhysics();
+    static const int64_t frequency=[](){LARGE_INTEGER f{};QueryPerformanceFrequency(&f);return int64_t(f.QuadPart);}();
+    LARGE_INTEGER now{}; QueryPerformanceCounter(&now);
+    const LONG64 generation=ReadI64(g_callbackData+DataFrameGenerationOffset);
+    const uintptr_t subsystem=g_subsystem.load(std::memory_order_acquire);
+    auto& memo=g_selectedVehicleMemo;
+    if (generation!=memo.generation || subsystem!=memo.subsystem || now.QuadPart-memo.at>frequency/500)
+        memo={generation,subsystem,ScanSelectedVehiclePhysics(),now.QuadPart};
+    return memo.physics;
 }
 static bool ReadSelectedVehicleBinding(uintptr_t component,SelectedVehicleBinding* out)
 {

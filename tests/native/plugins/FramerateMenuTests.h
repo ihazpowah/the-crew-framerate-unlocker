@@ -240,10 +240,11 @@ static void Check()
     g_targetFps.store(120);
     menu::g_setVariable = Set; menu::g_settingsEvent = Event; menu::g_refreshSettings = Refresh;
     menu::g_applySettings = Apply; menu::g_discardSettings = Discard;
-    // Persistence uses a temporary DAT inside this test executable's directory.
-    wchar_t path[MAX_PATH]{}; GetModuleFileNameW(nullptr, path, MAX_PATH);
-    menu::g_datPath = std::wstring(path) + L".fps-test.dat";
-    DeleteFileW(menu::g_datPath.c_str());
+    // Each process owns a unique temporary DAT, including concurrent test runs.
+    wchar_t directory[MAX_PATH]{}, path[MAX_PATH]{};
+    assert(GetTempPathW(MAX_PATH,directory));
+    assert(GetTempFileNameW(directory,L"fps",0,path));
+    menu::g_datPath = path;
     assert(PersistMenuFps(menu::g_datPath, 120));
     selection = 2;
     assert(menu::SettingsEventHook(object));
@@ -501,6 +502,9 @@ static void Check()
     // Apply native 60 as well as Unlimited using the same DAT path.
     selection = 1; assert(menu::SettingsEventHook(object));
     assert(call(settings));
+    if(g_targetFps.load()!=60 || *interval!=1.0f/60)
+        fprintf(stderr,"FPS native Apply mismatch: target=%d interval=%.9g staged=%d current=%d saved=%d vsync=%d error=%lu\n",
+            g_targetFps.load(),double(*interval),menu::g_staged.index,*reinterpret_cast<int*>(settings+0x24),*reinterpret_cast<int*>(settings+0x8c),*reinterpret_cast<int*>(settings+0xb4),GetLastError());
     assert(g_targetFps.load() == 60 && *interval == 1.0f / 60);
     assert(LoadMenuFps(menu::g_datPath) == 60 && menu::g_staged.index == -1);
     selection = 2; assert(menu::SettingsEventHook(object));
@@ -551,12 +555,15 @@ static void Check()
         assert(menu::SettingsEventHook(object));
         *reinterpret_cast<int*>(settings+0x24)=fps==30?30:60;
         assert(call(settings));
+        if(g_targetFps.load()!=fps || *interval!=1.0f/fps)
+            fprintf(stderr,"FPS refresh Apply mismatch: index=%zu fps=%d target=%d interval=%.9g expected=%.9g ceiling=%d staged=%d choices=%zu error=%lu\n",
+                i,fps,g_targetFps.load(),double(*interval),double(1.0f/fps),g_vsyncRefreshCeiling.load(),menu::g_staged.index,menu::g_options.size(),GetLastError());
         assert(g_targetFps.load()==fps && *interval==1.0f/fps);
         assert(LoadMenuFps(menu::g_datPath)==fps && menu::IndexForTarget(object+8)==int(i));
         assert(g_highFpsPresentationEnabled.load()==(fps>60));
     }
     availableRates.clear();
-    DeleteFileW(menu::g_datPath.c_str()); VirtualFree(stub,0,MEM_RELEASE);
+    assert(DeleteFileW(menu::g_datPath.c_str())); VirtualFree(stub,0,MEM_RELEASE);
     g_manager = oldManager; g_gameModuleBase = oldBase; g_targetFps.store(oldTarget); SetPipelineTarget(oldTarget);
     g_vsyncRefreshCeiling.store(oldCeiling); g_nativeMenuFps.store(oldNativeFps);
     display::g_readCurrentDisplay = oldCurrentDisplay;

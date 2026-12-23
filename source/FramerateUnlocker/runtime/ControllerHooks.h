@@ -72,16 +72,30 @@ static bool InstallControllerHooks(
             GameBuild::At(g_gameModuleBase, PhysicsCallbackRva));
     const auto cpuSourceCode = BuildCpuTransformSourceStub(g_allocation + CpuTransformSourceStubOffset, g_gameModuleBase);
     const auto cpuPaletteCode = BuildCpuPaletteSourceStub(g_allocation + CpuPaletteSourceStubOffset, g_gameModuleBase);
+    std::vector<uint8_t> cpuReadSiteCode[std::size(CpuTransformReadSites)];
+    for (size_t i = 0; i < std::size(CpuTransformReadSites); ++i)
+    {
+        const uintptr_t resume = GameBuild::At(g_gameModuleBase, CpuTransformReadSites[i]);
+        if (!resume) return false;
+        cpuReadSiteCode[i] = BuildCpuTransformReadSiteStub(g_allocation + CpuTransformReadStubOffset + i * CpuTransformReadStubStride,
+            resume, reinterpret_cast<uintptr_t>(g_cpuTransformReadSiteHelpers[i]));
+        if (cpuReadSiteCode[i].size() > CpuTransformReadStubStride) return false;
+    }
 
     if (renderCode.size() > CameraPacketStubOffset ||
         cameraPacketCode.size() >
             PhysicsStubOffset-CameraPacketStubOffset ||
         physicsCode.size() > CpuTransformSourceStubOffset-PhysicsStubOffset ||
         cpuSourceCode.size() > CpuPaletteSourceStubOffset-CpuTransformSourceStubOffset ||
-        cpuPaletteCode.size() > CodePageSize-CpuPaletteSourceStubOffset)
+        cpuPaletteCode.size() > CpuTransformReadStubOffset-CpuPaletteSourceStubOffset ||
+        CpuTransformReadStubOffset + std::size(CpuTransformReadSites) * CpuTransformReadStubStride > CodePageSize)
     {
         return false;
     }
+    for (size_t i = 0; i < std::size(CpuTransformReadSites); ++i)
+        if (!SafeCopyTo(g_allocation + CpuTransformReadStubOffset + i * CpuTransformReadStubStride,
+                cpuReadSiteCode[i].data(), cpuReadSiteCode[i].size()))
+            return false;
 
     if (!SafeCopyTo(
             g_renderStub,

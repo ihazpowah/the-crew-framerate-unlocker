@@ -310,6 +310,17 @@ static std::vector<uint8_t> BuildCpuTransformSourceStub(uintptr_t stub, uintptr_
     AddRelativeBranch(bytes,stub,GameBuild::At(moduleBase, resumeRva),0xe9);
     return bytes;
 }
+// Entered by a jump in place of a five-byte CALL to the resource read 0x17378B0: calls the
+// site's helper with the CALL's own stack, arguments and home area, then resumes after the
+// CALL. A real CALL and RET keep the return predictor in step; the helper knows its site.
+static std::vector<uint8_t> BuildCpuTransformReadSiteStub(uintptr_t stub, uintptr_t resume, uintptr_t helper)
+{
+    std::vector<uint8_t> bytes;
+    Add(bytes, 0x48, 0xb8); AddInt64(bytes, helper);
+    Add(bytes, 0xff, 0xd0);
+    AddRelativeBranch(bytes, stub, resume, 0xe9);
+    return bytes;
+}
 static std::vector<uint8_t> BuildCpuPaletteSourceStub(uintptr_t stub,uintptr_t moduleBase,
     uintptr_t helper=reinterpret_cast<uintptr_t>(&ResolveCpuPaletteSource))
 {

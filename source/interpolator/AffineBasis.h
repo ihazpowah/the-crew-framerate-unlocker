@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include "Inline.h"
 
 namespace interpolator {
 // Affine transforms may contain modest scale/shear beyond the rigid path.
@@ -45,7 +46,7 @@ namespace AffineBasisDetail
         out[6] = in[2]; out[7] = in[5]; out[8] = in[8];
     }
 
-    static inline void Mul3(const double a[9], const double b[9], double out[9])
+    static INTERPOLATOR_FORCEINLINE void Mul3(const double a[9], const double b[9], double out[9])
     {
         double r[9] = {};
         for (int row = 0; row < 3; ++row)
@@ -127,7 +128,7 @@ static inline bool PolarDecompose(const float* matrix, double rotation[9], doubl
         double w, x, y, z;
     };
 
-    static inline Quat Normalize(Quat q)
+    static INTERPOLATOR_FORCEINLINE Quat Normalize(Quat q)
     {
         const double len = std::sqrt(q.w*q.w + q.x*q.x + q.y*q.y + q.z*q.z);
         if (!(len > 1e-12) || !std::isfinite(len))
@@ -175,7 +176,14 @@ static inline bool PolarDecompose(const float* matrix, double rotation[9], doubl
         return Normalize(q);
     }
 
-    static inline Quat SlerpPrepared(Quat a, Quat b, double alpha)
+    // Alpha-independent slerp terms for one endpoint pair.
+    struct SlerpPlan
+    {
+        Quat a, b;
+        double dot, theta, sinTheta;
+    };
+
+    static INTERPOLATOR_FORCEINLINE SlerpPlan PrepareSlerp(Quat a, Quat b)
     {
         double dot = a.w*b.w + a.x*b.x + a.y*b.y + a.z*b.z;
         if (dot < 0.0)
@@ -184,8 +192,20 @@ static inline bool PolarDecompose(const float* matrix, double rotation[9], doubl
             dot = -dot;
         }
         dot = std::clamp(dot, 0.0, 1.0);
+        SlerpPlan plan{a, b, dot, 0.0, 0.0};
+        if (dot <= 0.9995)
+        {
+            plan.theta = std::acos(dot);
+            plan.sinTheta = std::sin(plan.theta);
+        }
+        return plan;
+    }
 
-        if (dot > 0.9995)
+    static INTERPOLATOR_FORCEINLINE Quat EvaluateSlerp(const SlerpPlan& plan, double alpha)
+    {
+        const Quat& a = plan.a;
+        const Quat& b = plan.b;
+        if (plan.dot > 0.9995)
         {
             return Normalize({
                 a.w + (b.w-a.w)*alpha,
@@ -195,13 +215,11 @@ static inline bool PolarDecompose(const float* matrix, double rotation[9], doubl
             });
         }
 
-        const double theta = std::acos(dot);
-        const double sinTheta = std::sin(theta);
-        if (std::fabs(sinTheta) < 1e-12)
+        if (std::fabs(plan.sinTheta) < 1e-12)
             return a;
 
-        const double wa = std::sin((1.0-alpha)*theta) / sinTheta;
-        const double wb = std::sin(alpha*theta) / sinTheta;
+        const double wa = std::sin((1.0-alpha)*plan.theta) / plan.sinTheta;
+        const double wb = std::sin(alpha*plan.theta) / plan.sinTheta;
         return Normalize({
             wa*a.w + wb*b.w,
             wa*a.x + wb*b.x,
@@ -210,7 +228,12 @@ static inline bool PolarDecompose(const float* matrix, double rotation[9], doubl
         });
     }
 
-static inline void QuatToRotation(Quat q, double r[9])
+    static inline Quat SlerpPrepared(Quat a, Quat b, double alpha)
+    {
+        return EvaluateSlerp(PrepareSlerp(a, b), alpha);
+    }
+
+static INTERPOLATOR_FORCEINLINE void QuatToRotation(Quat q, double r[9])
     {
         q = Normalize(q);
         const double xx=q.x*q.x, yy=q.y*q.y, zz=q.z*q.z;
@@ -237,9 +260,13 @@ struct AffineBasisCache
     AffineBasisEndpoint previous,current;
     float constantBasis[9]{};
     bool constantReady=false;
+    // Keyed by the exact endpoint rotations it was prepared from.
+    AffineBasisDetail::Quat slerpFrom{},slerpTo{};
+    AffineBasisDetail::SlerpPlan slerp{};
+    bool slerpReady=false;
 };
 template<int Stride=3>
-static inline bool AffineBasisMatches(const float* matrix,const AffineBasisEndpoint& endpoint)
+static INTERPOLATOR_FORCEINLINE bool AffineBasisMatches(const float* matrix,const AffineBasisEndpoint& endpoint)
 {
     if (!endpoint.ready) return false;
     for (int row=0;row<3;++row)
@@ -315,9 +342,15 @@ static inline bool InterpolateAffineBasis(
         for (int row=0;row<3;++row) std::memcpy(out+row*Stride,cache->constantBasis+row*3,3*sizeof(float));
         return true;
     }
-    if (cache) cache->constantReady=false;
-    AffineBasisCache local;
-    auto& endpoints=cache ? *cache : local;
+    if (!cache)
+    {
+        // Endpoint caches never change the result; callers without one get a
+        // temporary only on this path.
+        AffineBasisCache local;
+        return InterpolateAffineBasis<Stride>(out, previous, current, alpha, &local);
+    }
+    cache->constantReady=false;
+    auto& endpoints=*cache;
     // A physics rollover makes the last current endpoint the new previous one.
     if (!AffineBasisMatches<Stride>(previous,endpoints.previous) &&
         AffineBasisMatches<Stride>(previous,endpoints.current)) endpoints.previous=endpoints.current;
@@ -337,7 +370,13 @@ static inline bool InterpolateAffineBasis(
     // Stretch remains unchanged; the final reflection below restores authored A.
     const auto q0 = endpoints.previous.rotation;
     const auto q1 = endpoints.current.rotation;
-    const auto q = AffineBasisDetail::SlerpPrepared(q0, q1, alpha);
+    if (!endpoints.slerpReady ||
+        std::memcmp(&endpoints.slerpFrom, &q0, sizeof(q0)) || std::memcmp(&endpoints.slerpTo, &q1, sizeof(q1)))
+    {
+        endpoints.slerp = AffineBasisDetail::PrepareSlerp(q0, q1);
+        endpoints.slerpFrom = q0; endpoints.slerpTo = q1; endpoints.slerpReady = true;
+    }
+    const auto q = AffineBasisDetail::EvaluateSlerp(endpoints.slerp, alpha);
 
     double rotation[9];
     AffineBasisDetail::QuatToRotation(q, rotation);

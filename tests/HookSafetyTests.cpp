@@ -3,7 +3,63 @@
 #define TheCrewFramerateUnlocker_STALE_CLOCK_TESTS
 static void StaleClockTestBeforeLock(unsigned path);
 #define THECREW_PAGE_VALIDATION_TESTS
+// Failure-only fixture diagnostics; production continues to call Win32 directly.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <cstdio>
+#include <cwchar>
+static thread_local DWORD fixtureReplacementError=ERROR_SUCCESS;
+static thread_local bool fixtureReplacementInjection=false;
+static thread_local unsigned fixtureReplacementFailures=0, fixtureReplacementAttempts=0;
+static thread_local DWORD fixtureInjectedReplacementError=ERROR_SUCCESS;
+static BOOL WINAPI FpsFixtureMoveFileExW(LPCWSTR existing,LPCWSTR destination,DWORD flags)
+{
+    if(fixtureReplacementInjection)
+    {
+        ++fixtureReplacementAttempts;
+        if(fixtureReplacementFailures)
+        {
+            --fixtureReplacementFailures;
+            fixtureReplacementError=fixtureInjectedReplacementError;
+            SetLastError(fixtureInjectedReplacementError);
+            return FALSE;
+        }
+    }
+    const BOOL result=::MoveFileExW(existing,destination,flags);
+    const DWORD error=GetLastError();
+    fixtureReplacementError=result?ERROR_SUCCESS:error;
+    if(!result&&!fixtureReplacementInjection)
+        std::fprintf(stderr,"Fixture DAT replacement failed: error=%lu\n",error);
+    SetLastError(error);return result;
+}
+// Opens for reading fail this many times with the given error (another program holds the DAT).
+static thread_local unsigned fixtureOpenFailures=0, fixtureOpenAttempts=0;
+static thread_local DWORD fixtureOpenError=ERROR_SUCCESS;
+static HANDLE WINAPI FpsFixtureCreateFileW(LPCWSTR path,DWORD access,DWORD share,LPSECURITY_ATTRIBUTES security,
+    DWORD creation,DWORD flags,HANDLE pattern)
+{
+    if(access==GENERIC_READ && fixtureOpenError!=ERROR_SUCCESS)
+    {
+        ++fixtureOpenAttempts;
+        if(fixtureOpenFailures)
+        {
+            --fixtureOpenFailures;
+            SetLastError(fixtureOpenError);
+            return INVALID_HANDLE_VALUE;
+        }
+    }
+    return ::CreateFileW(path,access,share,security,creation,flags,pattern);
+}
+#define MoveFileExW FpsFixtureMoveFileExW
+#define CreateFileW FpsFixtureCreateFileW
 #include "FramerateUnlockerHarness.h"
+#undef CreateFileW
+#undef MoveFileExW
 #include "reference/LegacyLightCorrection.h"
 #include "reference/LegacyNativeSerializers.h"
 #include "reference/LegacyCpuLightConsumption.h"
@@ -19,7 +75,16 @@ using namespace IntegratedController;
 #include "native/plugins/CursorHeightTests.h"
 #include "native/plugins/RenderResponseTests.h"
 #include "native/plugins/DriverPoseTests.h"
+#include "native/plugins/TrainMotionTests.h"
+#include "native/plugins/MappedWriteProbeTests.h"
+#include "native/plugins/TaskGateTests.h"
+#include "native/plugins/ViewResourceTests.h"
+#include "native/plugins/RecordInitTests.h"
+#include "native/plugins/BatchBuildTests.h"
+#include "native/plugins/JobPoolsTests.h"
+#include "native/plugins/FieldCopyTests.h"
 #include "native/plugins/ManualShiftTests.h"
+#include "native/plugins/MappedWriteProbeTests.h"
 #include "GameBuildTests.h"
 #include "native/plugins/MenuSettingsTests.h"
 #include "native/hooks/NativeHookChainTests.h"
@@ -38,11 +103,15 @@ using namespace IntegratedController;
 #include "native/presentation/LightConsumptionScalingTests.h"
 #include "native/presentation/ScalingPathTests.h"
 #include "native/cpu/CpuPageValidationTests.h"
+#include "native/cpu/CpuReadabilityCacheTests.h"
+#include "native/cpu/CpuCaptureReuseTests.h"
 #include "native/presentation/LightPayloadIndexTests.h"
 #include "native/presentation/LightSourceHistoryLookupTests.h"
 #include "reference/LegacyUploadRoutingTests.h"
 #include "native/cpu/PlayerTagPresentationTests.h"
 #include "native/cpu/CpuInterpolationTests.h"
+#include "native/cpu/TyreSmokePresentationTests.h"
+#include "native/cpu/NosFlamePresentationTests.h"
 #include "native/cpu/CpuAdmissionTests.h"
 #include "native/cpu/CpuHistoryPruningTests.h"
 #include "native/presentation/EffectPopulationTests.h"
@@ -613,8 +682,19 @@ int main()
     CursorHeightTests::Check();
     RenderResponseTests::Check();
     DriverPoseTests::Check();
+    TrainMotionTests::Check();
+    MappedWriteProbeTests::Check();
+    TaskGateTests::Check();
+    ViewResourceTests::Check();
+    RecordInitTests::Check();
+    BatchBuildTests::Check();
+    JobPoolsTests::Check();
+    FieldCopyTests::Check();
     ManualShiftTests::Check();
+    MappedWriteProbeTests::Check();
     CpuInterpolationTests::Check();
+    TyreSmokePresentationTests::Check();
+    NosFlamePresentationTests::Check();
     CpuAdmissionTests::Check();
     CpuHistoryPruningTests::Check();
     EffectPopulationTests::Check();
@@ -635,6 +715,8 @@ int main()
     LightConsumptionScalingTests::Check();
     ScalingPathTests::Check();
     CpuPageValidationTests::Check();
+    CpuReadabilityCacheTests::Check();
+    CpuCaptureReuseTests::Check();
     CpuLightCameraBasisTests::Check();
     LightPayloadIndexTests::Check();
     LightSourceHistoryLookupTests::Check();

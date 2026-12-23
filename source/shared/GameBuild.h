@@ -30,12 +30,47 @@ static const AddressPair* Find(uintptr_t canonical)
     return first < sizeof(addresses) / sizeof(addresses[0]) &&
         addresses[first].canonical == canonical ? &addresses[first] : nullptr;
 }
-static uintptr_t Rva(uintptr_t canonical)
+// Translations are immutable per profile. Hot render paths resolve the same few
+// addresses thousands of times per frame, so remember each lookup result.
+// A slot packs the 32-bit query above its 32-bit result; zero is empty.
+struct TranslationMemo
 {
-    if (!alternate.load()) return canonical;
+    std::atomic<uint64_t> slots[1024]{};
+    __declspec(noinline) uintptr_t Get(uintptr_t key, uintptr_t (*resolve)(uintptr_t))
+    {
+        if (!key || key > UINT32_MAX) return resolve(key);
+        auto& slot = slots[(key * 0x9e3779b97f4a7c15ull) >> 54];
+        const uint64_t packed = slot.load(std::memory_order_relaxed);
+        if (packed >> 32 == key) return uint32_t(packed) == UINT32_MAX ? UINTPTR_MAX : uintptr_t(uint32_t(packed));
+        const uintptr_t result = resolve(key);
+        if (result < UINT32_MAX || result == UINTPTR_MAX)
+            slot.store(uint64_t(key) << 32 | uint32_t(result), std::memory_order_relaxed);
+        return result;
+    }
+};
+static TranslationMemo rvaMemo, canonicalMemo;
+static uintptr_t FindRva(uintptr_t canonical)
+{
     const auto* pair = Find(canonical);
     // An unaudited address never falls back to the other executable's layout.
     return pair ? pair->alternate : 0;
+}
+static uintptr_t FindCanonical(uintptr_t rva)
+{
+    size_t first = 0, last = sizeof(reverseAddresses) / sizeof(reverseAddresses[0]);
+    while (first < last)
+    {
+        const size_t mid = first + (last - first) / 2;
+        if (reverseAddresses[mid].alternate < rva) first = mid + 1;
+        else last = mid;
+    }
+    return first < sizeof(reverseAddresses) / sizeof(reverseAddresses[0]) &&
+        reverseAddresses[first].alternate == rva ? reverseAddresses[first].canonical : UINTPTR_MAX;
+}
+static uintptr_t Rva(uintptr_t canonical)
+{
+    if (!alternate.load()) return canonical;
+    return rvaMemo.Get(canonical, FindRva);
 }
 static uintptr_t At(uintptr_t base, uintptr_t canonical)
 {
@@ -46,15 +81,7 @@ static uintptr_t At(uintptr_t base, uintptr_t canonical)
 static uintptr_t Canonical(uintptr_t rva)
 {
     if (!alternate.load()) return rva;
-    size_t first = 0, last = sizeof(reverseAddresses) / sizeof(reverseAddresses[0]);
-    while (first < last)
-    {
-        const size_t mid = first + (last - first) / 2;
-        if (reverseAddresses[mid].alternate < rva) first = mid + 1;
-        else last = mid;
-    }
-    return first < sizeof(reverseAddresses) / sizeof(reverseAddresses[0]) &&
-        reverseAddresses[first].alternate == rva ? reverseAddresses[first].canonical : UINTPTR_MAX;
+    return canonicalMemo.Get(rva, FindCanonical);
 }
 static const uint8_t* Signature(uintptr_t canonical, const uint8_t* expected, size_t size)
 {

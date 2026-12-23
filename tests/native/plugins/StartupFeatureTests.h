@@ -18,6 +18,7 @@ static void Check()
     assert(!IntegratedController::ManualShift::Install());
     assert(!IntegratedController::RenderResponse::Install());
     assert(!IntegratedController::DriverPose::Install());
+    assert(!IntegratedController::TrainMotion::Install());
     assert(!g_presentationActive.load());
     InstallOptionalFeatures();
     assert(g_presentationActive.load());

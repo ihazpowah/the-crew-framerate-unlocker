@@ -16,7 +16,12 @@ static void InstallOptionalFeatures()
     IntegratedController::ManualShift::Install();
     IntegratedController::RenderResponse::Install();
     IntegratedController::DriverPose::Install();
+    IntegratedController::TrainMotion::Install();
+    IntegratedController::MappedWriteProbe::Install();
+    IntegratedController::TaskGate::Maintain();
     IntegratedController::InstallLightSourceHook();
+    IntegratedController::InstallCpuParticleEmitterHook();
+    IntegratedController::InstallCpuNosRenderHooks();
 }
 
 // Initialize required core features, attempt optional features, then run.

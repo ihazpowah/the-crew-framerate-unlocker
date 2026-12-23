@@ -48,9 +48,17 @@ static void __fastcall Families(uintptr_t)
     for (uintptr_t caller:{uintptr_t(0x170039a),uintptr_t(0x1700c4b),uintptr_t(0x16f8170),uintptr_t(0x16f8e3a),uintptr_t(0x16dcfe1)})
         assert(CpuReadForWriter(g_gameModuleBase+0x26db030,&transformHandle,g_gameModuleBase+caller)==pose);
     assert(CpuReadForWriter(g_gameModuleBase+0x26db030,&transformHandle,g_gameModuleBase+0x123)==native);
+    // Each audited CALL's own helper gives the answer CpuReadForWriter gives for that caller:
+    // the five transform copies get the pose; the wheel and ribbon sites keep this resource native.
+    for (size_t i=0;i<std::size(CpuTransformReadSites);++i)
+        assert(g_cpuTransformReadSiteHelpers[i](g_gameModuleBase+0x26db030,&transformHandle)==
+            CpuReadForWriter(g_gameModuleBase+0x26db030,&transformHandle,g_gameModuleBase+CpuTransformReadSites[i]));
+    assert(g_cpuTransformReadSiteHelpers[0](g_gameModuleBase+0x26db030,&transformHandle)==pose);
+    assert(g_cpuTransformReadSiteHelpers[5](g_gameModuleBase+0x26db030,&transformHandle)==native);
     auto* bytes=reinterpret_cast<NativeTransformResource*>(native);
     const float old=bytes->matrix[12]; bytes->matrix[12]+=1;
     assert(CpuReadForWriter(g_gameModuleBase+0x26db030,&transformHandle,g_gameModuleBase+0x170039a)==native);
+    assert(g_cpuTransformReadSiteHelpers[0](g_gameModuleBase+0x26db030,&transformHandle)==native);
     bytes->matrix[12]=old;
 }
 static void __fastcall Renderer(uintptr_t camera)
@@ -184,6 +192,41 @@ static void CheckBindingAndHandoff()
     alignas(16) NativeCameraPose cameraOutput{}; float viewport[]={1920,1080};
     expectedViewport=uintptr_t(viewport); expectedAspect=.375f; expectedCar=1003; expectedCamera=105;
     nativePacket=uintptr_t(cameraPacket); outerAddress=0x123400;
+    {
+        // Recorded cockpit order: the main-view builder runs before the render
+        // thread latches its CPU snapshot. Both must consume the same camera.
+        assert(!g_inCpuRenderScope && !g_renderCpuSnapshot);
+        const auto published=g_pendingCpuSnapshot;
+        alignas(16) uint8_t selectedPacket[0x60];
+        assert(PrepareCpuCameraPacket(nativePacket,selectedPacket));
+        assert(!memcmp(selectedPacket,packetBefore,0x10) && !memcmp(selectedPacket+0x40,packetBefore+0x40,0x20));
+        const auto calls=cameraCalls;
+        CpuCameraHook(nativePacket,uintptr_t(&cameraOutput),viewport,expectedAspect);
+        assert(cameraCalls==calls+1 && std::fabs(cameraOutput.high[0]+cameraOutput.low[0]-105)<.002);
+        assert(!g_inCpuRenderScope && !g_renderCpuSnapshot);
+        g_inCpuRenderScope=true;
+        assert(PrepareCpuCameraPacket(nativePacket,selectedPacket) && !g_renderCpuSnapshot);
+        g_inCpuRenderScope=false;
+        auto invalid=std::make_shared<CpuPresentationSnapshot>(*published);
+        invalid->transformTable+=8;g_pendingCpuSnapshot=invalid;
+        assert(!PrepareCpuCameraPacket(nativePacket,selectedPacket));
+        invalid->transformTable=published->transformTable;invalid->generation--;
+        assert(!PrepareCpuCameraPacket(nativePacket,selectedPacket));
+        invalid->generation=published->generation;invalid->epoch++;
+        assert(!PrepareCpuCameraPacket(nativePacket,selectedPacket));
+        g_pendingCpuSnapshot=published;
+        const uint64_t savedHandle=*reinterpret_cast<uint64_t*>(cameraOwner+0x60);
+        WritePtr(uintptr_t(cameraOwner)+0x60,savedHandle+1);
+        assert(!PrepareCpuCameraPacket(nativePacket,selectedPacket));
+        WritePtr(uintptr_t(cameraOwner)+0x60,savedHandle);
+        assert(!PrepareCpuCameraPacket(uintptr_t(packetBefore),selectedPacket)); // same bytes, foreign resource
+        cameraPacket[0x10]^=1;assert(!PrepareCpuCameraPacket(nativePacket,selectedPacket));cameraPacket[0x10]^=1;
+        // A stale early build forwards the complete original ABI unchanged.
+        WriteI64(g_callbackData+DataFrameGenerationOffset,published->generation+1);
+        expectedCamera=110;CpuCameraHook(nativePacket,uintptr_t(&cameraOutput),viewport,expectedAspect);
+        expectedCamera=105;WriteI64(g_callbackData+DataFrameGenerationOffset,published->generation);
+        assert(!memcmp(cameraPacket,packetBefore,sizeof(packetBefore)));
+    }
     CpuRendererHook(uintptr_t(&cameraOutput));
     assert(!g_inCpuRenderScope && !g_renderCpuSnapshot && cameraCalls);
     assert(!memcmp(&pose,&native,sizeof(pose)) && !memcmp(cameraPacket,packetBefore,sizeof(packetBefore)));
@@ -191,6 +234,7 @@ static void CheckBindingAndHandoff()
     // Zero-substep frame: history does not advance, but a native touch still
     // refreshes the providers at a new presentation phase.
     Clock(3,11,.75); CpuAlternatePublishHook(); expectedCar=1004.5f; expectedCamera=107.5f;
+    CpuCameraHook(nativePacket,uintptr_t(&cameraOutput),viewport,expectedAspect);
     CpuRendererHook(uintptr_t(&cameraOutput)); assert(touches==3);
     assert(alternatePublications==2 && publications==1);
     // Next native endpoint proves the previous blended copy never fed history.
@@ -256,12 +300,17 @@ static void CheckBindingAndHandoff()
         g_cpuPaletteTouch=TouchPalette; paletteTouches=0; g_cpuPaletteHistory.clear();
         Clock(20,20,.5); CaptureCpuFrame();
         assert(g_pendingCpuSnapshot->transforms.size()==2 && g_pendingCpuSnapshot->palettes.size()==2 && paletteTouches==2);
+        // Outfit/POV skin packets are independent even when their native world
+        // transform is shared. Capturing that transform twice would also advance
+        // its history twice for one publication.
+        memcpy(driverOwner+0x30,&transformHandle,8); memcpy(driverPacket+0x18,&transformHandle,8);
         wheelBones[0].values[0]=wheelBones[0].values[5]=0;
         wheelBones[0].values[1]=-1; wheelBones[0].values[4]=1;
         driverBones[1].values[12]=6;
         const auto wheelNative=wheelBones[0], driverNative=driverBones[1];
         Clock(21,21,.5); CaptureCpuFrame();
         assert(paletteTouches==4 && g_pendingCpuSnapshot->palettes.size()==2);
+        assert(g_pendingCpuSnapshot->transforms.size()==1);
         g_inCpuRenderScope=true; g_cpuFamiliesOriginal=NoFamilies; g_renderCpuSnapshot.reset(); CpuFamiliesHook(0);
         const auto wheelInput=ResolveCpuPaletteSource(g_gameModuleBase+CpuPaletteRootRva,&transformHandle,outerAddress);
         const auto wheelCopy=*reinterpret_cast<const CpuPaletteResource*>(wheelInput);
@@ -295,6 +344,31 @@ static void CheckBindingAndHandoff()
         WritePtr(uintptr_t(driverBinding)+0xa8,uintptr_t(actor));
         Clock(24,23,.5); CaptureCpuFrame();
         assert(g_pendingCpuSnapshot->transforms.size()==1 && g_pendingCpuSnapshot->palettes.size()==1 && g_cpuPaletteHistory.count(uint32_t(driverHandle)));
+        WritePtr(uintptr_t(driverBinding)+0xa8,uintptr_t(seat));
+        driverResource.count=3;
+        LONG64 movingTick=25;
+        double position=1000;
+        for(uintptr_t type:{uintptr_t(0x20b5ad0),uintptr_t(0x20b5ce0)})
+        {
+            WritePtr(uintptr_t(driver),g_gameModuleBase+type);
+            for(double speed:{120.,125.,130.,250.})
+            {
+                const double step=speed/3.6/60.;
+                for(unsigned update=0;update<4;++update,++movingTick)
+                {
+                    position+=step; pose.matrix[12]=float(std::floor(position));pose.low[0]=float(position-std::floor(position));
+                    Clock(movingTick,movingTick,.5);const auto before=touches;CaptureCpuFrame();
+                    assert(g_pendingCpuSnapshot->transforms.size()==1 && g_pendingCpuSnapshot->palettes.size()==2);
+                    assert(touches==before+1);
+                    if(update)
+                    {
+                        float selected[16];assert(NativeTransformToWorldMatrix(g_pendingCpuSnapshot->transforms[0].presented,selected));
+                        assert(std::fabs(WorldMatrixPosition(selected,0)-(position-step*.5))<.001);
+                    }
+                    assert(g_pendingCpuSnapshot->byPalette.count(transformHandle) && g_pendingCpuSnapshot->byPalette.count(driverHandle));
+                }
+            }
+        }
         g_inCpuRenderScope=false; g_renderCpuSnapshot.reset();
         WritePtr(uintptr_t(actor)+0x188,0); g_cpuPaletteHistory.clear();
         g_pendingCpuSnapshot.reset(); g_cpuPaletteTouch=nullptr;
@@ -362,6 +436,38 @@ static void CheckNativePoseConversion()
     const auto antipodal=WorldMatrixToCameraPose(c1,out);
     double dot=0; for (int i=0;i<4;++i) dot+=double(antipodal.rotation[i])*camera.rotation[i];
     assert(std::fabs(std::fabs(dot)-1)<1e-5);
+
+    // The native frustum takes its origin from high XYZ alone. At cockpit
+    // speeds the render correction must not remain entirely in low XYZ:
+    // that preserves the full pose but leaves visibility up to a tick behind.
+    NativeCameraPose moving=c1;
+    moving.high[0]=90000; moving.high[1]=-52000; moving.high[2]=210;
+    moving.low[0]=.001f; moving.low[1]=-.001f; moving.low[2]=.000003f;
+    const auto original=moving;
+    for (double speed:{120.,125.,150.,250.})
+        for (double alpha:{0.,.25,.5,.75,1.})
+        {
+            CameraPoseToWorldMatrix(moving,out);
+            const double correction=speed/3.6/60*alpha;
+            out[3]-=float(correction); out[7]+=float(correction*.5);
+            const auto result=WorldMatrixToCameraPose(moving,out);
+            for (int axis=0;axis<3;++axis)
+            {
+                const double position=WorldMatrixPosition(out,axis);
+                assert(std::fabs(double(result.high[axis])+result.low[axis]-position)<1e-7);
+            }
+            // A high-only native consumer stays within float precision of the
+            // full presented camera, including above the reported speed boundary.
+            const double x=double(result.high[0])-WorldMatrixPosition(out,0);
+            const double y=double(result.high[1])-WorldMatrixPosition(out,1);
+            const double z=double(result.high[2])-WorldMatrixPosition(out,2);
+            assert(x*x+y*y+z*z<.005*.005);
+            assert(!memcmp(result.high+3,&opaque,4) && !memcmp(result.low+3,&opaque,4));
+            double rotationDot=0;
+            for (int i=0;i<4;++i) rotationDot+=double(result.rotation[i])*moving.rotation[i];
+            assert(std::fabs(std::fabs(rotationDot)-1)<1e-5);
+        }
+    assert(!memcmp(&moving,&original,sizeof(moving)));
 }
 static void CheckSourceStub(bool palette=false)
 {
@@ -401,6 +507,40 @@ static void CheckSourceStub(bool palette=false)
     assert(probe[0]==11 && probe[1]==22 && probe[2]==77 && probe[3]==8);
     assert(probe[4]==0x12345678abcdef00ull && probe[5]==11 && probe[6]==22 && probe[7]==33 && probe[8]==44 && (probe[9]&1));
     assert(!memcmp(memory+0x1080,memory+0x1100,96));
+    assert(VirtualFree(memory,0,MEM_RELEASE));
+}
+static uintptr_t siteRoot=0, siteHandle=0, siteReturn=0, siteAlignment=0;
+static uintptr_t __fastcall ReadSiteHelper(uintptr_t root,const uint64_t* handle)
+{
+    siteRoot=root; siteHandle=uintptr_t(handle); siteReturn=uintptr_t(_ReturnAddress());
+    siteAlignment=uintptr_t(_AddressOfReturnAddress())&15;
+    return 0x1234;
+}
+// The audited-CALL stub, entered by a jump where the CALL was: the helper gets the CALL's
+// arguments with the usual stack alignment, and the stub then resumes after the CALL.
+static void CheckReadSiteStub()
+{
+    auto* memory=static_cast<uint8_t*>(VirtualAlloc(nullptr,0x1000,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE));
+    assert(memory);
+    const uintptr_t stub=uintptr_t(memory), invoker=stub+0x400, resume=stub+0x500;
+    const auto code=BuildCpuTransformReadSiteStub(stub,resume,reinterpret_cast<uintptr_t>(&ReadSiteHelper));
+    assert(code.size()<=CpuTransformReadStubStride);
+    std::vector<uint8_t> call;
+    Add(call,0x48,0x83,0xec,0x28);                          // as at the game's CALL: RSP 16-aligned
+    Add(call,0x48,0xb9); AddInt64(call,11); Add(call,0x48,0xba); AddInt64(call,22);
+    AddRelativeBranch(call,invoker,stub,0xe9);             // MinHook's jump in place of the CALL
+    std::vector<uint8_t> finish; Add(finish,0x48,0x83,0xc4,0x28,0xc3);
+    memcpy(memory,code.data(),code.size());
+    memcpy(reinterpret_cast<void*>(invoker),call.data(),call.size());
+    memcpy(reinterpret_cast<void*>(resume),finish.data(),finish.size());
+    DWORD old=0; assert(VirtualProtect(memory,0x1000,PAGE_EXECUTE_READ,&old));
+    assert(FlushInstructionCache(GetCurrentProcess(),memory,0x1000));
+    assert(reinterpret_cast<uintptr_t(*)()>(invoker)()==0x1234);
+    // The helper is called from inside the stub (a real CALL), and the stub resumes the game.
+    assert(siteRoot==11 && siteHandle==22 && siteReturn==stub+12 && siteAlignment==8);
+    // Each site's helper answers as CpuReadForWriter does for that caller.
+    for (size_t i=0;i<std::size(CpuTransformReadSites);++i)
+        assert(g_cpuTransformReadSiteHelpers[i]);
     assert(VirtualFree(memory,0,MEM_RELEASE));
 }
 static uintptr_t __fastcall VehicleCtor(uintptr_t actor) { return actor; }
@@ -596,14 +736,55 @@ static void CheckSuspensionCapture()
     Clock(402,401,.75); CaptureCpuFrame(); assert(g_pendingCpuSnapshot->transforms.size()==3 && touches==9);
     const auto& sameTick=g_pendingCpuSnapshot->transforms[0]; float world[16]; assert(NativeTransformToWorldMatrix(sameTick.presented,world));
     assert(std::fabs(WorldMatrixPosition(world,0)-1004.625)<.002);
+    {
+        // Settled still transforms are read without a touch, so the renderer's change list
+        // stops re-uploading them. The capture they settle on and the next one still touch.
+        using namespace CpuAb;
+#ifdef THECREW_CPU_AB
+        assert((ReleaseBits>>SettledTouchBit)&1); // on by default, as in a release build
+        const uint64_t savedAlways=abAlways.load(); abAlways.store(savedAlways|(uint64_t(1)<<SettledTouchBit));
+#endif
+        Clock(403,402,.5); CaptureCpuFrame(); assert(touches==12); // endpoints become equal: settles
+        Clock(404,402,.75); CaptureCpuFrame(); assert(touches==15);
+        Clock(405,402,.9); CaptureCpuFrame(); assert(touches==15 && g_pendingCpuSnapshot->transforms.size()==3);
+        g_renderCpuSnapshot.reset(); CpuFamiliesHook(0); assert(g_renderCpuSnapshot==g_pendingCpuSnapshot);
+        for (unsigned i=0;i<3;++i)
+        {
+            // A skipped transform still delivers exactly its native bytes.
+            const uint64_t h=(uint64_t(7)<<32)|i;
+            const auto& output=*reinterpret_cast<const NativeTransformResource*>(ResolveCpuTransformSource(g_gameModuleBase+0x26db030,&h,0x100000+i*0x1000));
+            assert(!memcmp(output.matrix,poses[i].matrix,0x50));
+        }
+        // A new tick over the same bytes keeps them settled; a moved transform is touched again
+        // and must settle twice more before its touch is skipped.
+        Clock(406,403,.5); CaptureCpuFrame(); assert(touches==15);
+        poses[1].matrix[12]+=2; Clock(407,404,.5); CaptureCpuFrame(); assert(touches==16);
+        Clock(408,404,.75); CaptureCpuFrame(); assert(touches==17); // settles at the new bytes after this tick
+        Clock(409,405,.5); CaptureCpuFrame(); assert(touches==18);
+        Clock(410,405,.75); CaptureCpuFrame(); assert(touches==19);
+        Clock(411,405,.9); CaptureCpuFrame(); assert(touches==19);
+        g_renderCpuSnapshot.reset(); CpuFamiliesHook(0); assert(g_renderCpuSnapshot==g_pendingCpuSnapshot);
+        {
+            const uint64_t h=(uint64_t(7)<<32)|1;
+            const auto& output=*reinterpret_cast<const NativeTransformResource*>(ResolveCpuTransformSource(g_gameModuleBase+0x26db030,&h,0x101000));
+            assert(!memcmp(output.matrix,poses[1].matrix,0x50));
+        }
+#ifdef THECREW_CPU_AB
+        // With the bit off every captured transform is touched, as before.
+        abAlways.store(savedAlways&~(uint64_t(1)<<SettledTouchBit));
+        Clock(412,405,.95); CaptureCpuFrame(); assert(touches==22);
+        abAlways.store(savedAlways);
+#endif
+        g_renderCpuSnapshot.reset();
+    }
     // A new owner at the same slot cannot inherit that slot's old shear history.
     uint8_t replacementOwner[0x38]{}; memcpy(replacementOwner,owners[0],sizeof(replacementOwner));
-    WritePtr(records[0],uintptr_t(replacementOwner)); Clock(403,402,.5); CaptureCpuFrame();
+    WritePtr(records[0],uintptr_t(replacementOwner)); Clock(413,406,.5); CaptureCpuFrame();
     assert(!g_pendingCpuSnapshot->transforms[g_pendingCpuSnapshot->byTransform.at(uint64_t(7)<<32)].blended);
     // Full handle/packet disagreement and a foreign cached parent stay native.
-    WritePtr(uintptr_t(packets[0])+0x18,~0ull); Clock(404,403,.5); CaptureCpuFrame(); assert(g_pendingCpuSnapshot->transforms.size()==2);
-    WritePtr(c+0x15ff8,a+16); Clock(405,404,.5); CaptureCpuFrame(); assert(g_pendingCpuSnapshot->transforms.empty());
-    WritePtr(c+0x15ff8,a); WritePtr(c+0x58,UINT32_MAX); Clock(406,405,.5); CaptureCpuFrame(); assert(g_pendingCpuSnapshot->transforms.empty());
+    WritePtr(uintptr_t(packets[0])+0x18,~0ull); Clock(414,407,.5); CaptureCpuFrame(); assert(g_pendingCpuSnapshot->transforms.size()==2);
+    WritePtr(c+0x15ff8,a+16); Clock(415,408,.5); CaptureCpuFrame(); assert(g_pendingCpuSnapshot->transforms.empty());
+    WritePtr(c+0x15ff8,a); WritePtr(c+0x58,UINT32_MAX); Clock(416,409,.5); CaptureCpuFrame(); assert(g_pendingCpuSnapshot->transforms.empty());
     g_inCpuRenderScope=false; g_renderCpuSnapshot.reset(); ResetCpuInterpolation(); g_vehicleLifetimes.clear(); g_cpuBootstrappedRegistry=0;
     g_cpuTouch=nullptr; g_cpuTransformReadOriginal=nullptr; g_cpuFamiliesOriginal=nullptr;
     g_gameModuleBase=savedBase; g_callbackData=savedData; g_subsystem.store(savedSubsystem);
@@ -649,8 +830,7 @@ static void CheckLooseProps()
     CpuPaletteResource palette{0x1234,uintptr_t(&bone),1,1}; Table paletteTable{uintptr_t(&palette)};
     paletteTable.Bind(g_gameModuleBase+CpuPaletteRootRva); g_cpuPaletteTouch=TouchPalette;
     g_cpuTouch=Touch; g_cpuTransformReadOriginal=Read; g_cpuFamiliesOriginal=NoFamilies;
-    g_cpuPropProducerOriginal=Producer; g_cpuPropActorDtorOriginal=PropActorDtor; g_cpuPropComponentDtorOriginal=PropComponentDtor;
-    g_cpuTrafficLightDtorOriginal=PropActorDtor; g_cpuRoadSignDtorOriginal=PropActorDtor;
+    g_cpuPropProducerOriginal=Producer; g_cpuActorDtorOriginal=PropActorDtor; g_cpuPropComponentDtorOriginal=PropComponentDtor;
     CpuPropProducerHook(c,1.f/60); assert(g_propLifetimes.size()==1);
     Clock(500,500,.5); CaptureCpuFrame(); assert(g_pendingCpuSnapshot->transforms.size()==1 && !g_pendingCpuSnapshot->transforms[0].blended);
     pose.matrix[0]=0; pose.matrix[1]=1; pose.matrix[4]=-1; pose.matrix[5]=0; pose.matrix[12]+=6;
@@ -701,27 +881,31 @@ static void CheckLooseProps()
     ++transformTable.generation; Clock(508,506,.5); CaptureCpuFrame(); assert(g_pendingCpuSnapshot->transforms.empty()); --transformTable.generation;
     WritePtr(a+8,78); CpuPropProducerHook(c,1.f/60); Clock(509,507,.5); CaptureCpuFrame(); assert(!g_pendingCpuSnapshot->transforms[0].blended);
     propDtorCalls=0; CpuPropComponentDtorHook(c); assert(g_propLifetimes.empty() && propDtorCalls==1);
-    CpuPropProducerHook(c,1.f/60); CpuPropActorDtorHook(a); assert(g_propLifetimes.empty() && propDtorCalls==2);
-    // Fallen lights and signs are derived rigid actors, not the two base prop
-    // vtables. All ownership/mode guards must still apply to these exact types.
-    for (uintptr_t type:{uintptr_t(0x20aa870),uintptr_t(0x20baf60),uintptr_t(0x209ff40),uintptr_t(0x2114a90)})
+    CpuPropProducerHook(c,1.f/60); CpuActorDtorHook(a); assert(g_propLifetimes.empty() && propDtorCalls==2);
+    // Fallen lights and signs, struck parked and wrecked cars and speed cameras are derived
+    // rigid actors sharing the prop path. All ownership/mode guards must still apply to
+    // these exact types, and bound types must keep their BindingComponent.
+    struct PropType { uintptr_t type; bool bound; };
+    const PropType propTypes[]={{0x20aa870,true},{0x20baf60,true},{0x20665d0,true},{0x2117610,true},{0x20d9820,true},{0x2105b90,true},
+        {0x209ff40,false},{0x2114a90,false},{0x2114460,false},{0x2114880,false},{0x2114670,false},{0x2113e30,false},{0x2114250,false},
+        {0x2114040,false},{0x20d7e00,false}};
+    for (const auto& prop:propTypes)
     {
-        WritePtr(a,g_gameModuleBase+type); CpuPropProducerHook(c,1.f/60); assert(g_propLifetimes.size()==1);
+        WritePtr(a,g_gameModuleBase+prop.type); CpuPropProducerHook(c,1.f/60); assert(g_propLifetimes.size()==1);
         std::vector<CpuModelBinding> models;
         assert(CpuPropModelBindings(c,g_propLifetimes.at(c),models) && models.size()==1);
         WritePtr(b+0xa8,a+16); CpuPropProducerHook(c,1.f/60); assert(g_propLifetimes.empty()); WritePtr(b+0xa8,0);
         WritePtr(c+0x108,3); CpuPropProducerHook(c,1.f/60); assert(g_propLifetimes.empty()); WritePtr(c+0x108,0);
     }
-    WritePtr(a,g_gameModuleBase+0x2097be0); CpuPropProducerHook(c,1.f/60); assert(g_propLifetimes.empty());
     WritePtr(a,g_gameModuleBase+0x209ff40);
     // Quiet/sleeping endpoints remain a hold after the transition interval.
     CpuPropProducerHook(c,1.f/60); Clock(510,508,.5); CaptureCpuFrame(); Clock(511,509,.5); CaptureCpuFrame();
     float held[16]; assert(NativeTransformToWorldMatrix(g_pendingCpuSnapshot->transforms[0].presented,held));
     assert(std::fabs(WorldMatrixPosition(held,0)-1006.125)<.002 && std::fabs(held[0])<2e-4);
     unsigned derivedFrame=520;
-    for (uintptr_t type:{uintptr_t(0x209ff40),uintptr_t(0x2114a90)})
+    for (const auto& prop:propTypes)
     {
-        WritePtr(a,g_gameModuleBase+type); WritePtr(a+0x188,0); pose=endpoint; CpuPropProducerHook(c,1.f/60);
+        WritePtr(a,g_gameModuleBase+prop.type); WritePtr(a+0x188,prop.bound ? b : 0); pose=endpoint; CpuPropProducerHook(c,1.f/60);
         Clock(derivedFrame,derivedFrame,.5); CaptureCpuFrame(); assert(!g_pendingCpuSnapshot->transforms[0].blended);
         pose.matrix[0]=pose.matrix[5]=-1; pose.matrix[1]=pose.matrix[4]=0; pose.matrix[12]+=6;
         ++derivedFrame; Clock(derivedFrame,derivedFrame,.5); CaptureCpuFrame(); CpuFamiliesHook(0);
@@ -729,27 +913,250 @@ static void CheckLooseProps()
         assert(input!=uintptr_t(&pose)); float world[16]; assert(NativeTransformToWorldMatrix(*reinterpret_cast<const NativeTransformResource*>(input),world));
         assert(std::fabs(WorldMatrixPosition(world,0)-1009.125)<.002);
         assert(std::fabs(world[0]+std::sqrt(.5))<2e-4 && std::fabs(world[1]+std::sqrt(.5))<2e-4);
-        if (type==0x209ff40) CpuTrafficLightDtorHook(a); else CpuRoadSignDtorHook(a);
+        CpuActorDtorHook(a);
         assert(g_propLifetimes.empty());
         ++derivedFrame;
     }
-    WritePtr(a,g_gameModuleBase+0x20aa870); CpuPropProducerHook(c,1.f/60); assert(g_propLifetimes.empty());
-    WritePtr(a,g_gameModuleBase+0x2097be0); CpuPropProducerHook(c,1.f/60); assert(g_propLifetimes.empty());
+    for (const auto& prop:propTypes) if (prop.bound)
+    { WritePtr(a,g_gameModuleBase+prop.type); CpuPropProducerHook(c,1.f/60); assert(g_propLifetimes.empty()); }
+    // Keyframed life-event bodies and animated bodies stay outside prop admission.
+    for (uintptr_t type:{uintptr_t(0x20bb160),uintptr_t(0x210c5c0),uintptr_t(0x2097be0)})
+    { WritePtr(a,g_gameModuleBase+type); WritePtr(a+0x188,b); CpuPropProducerHook(c,1.f/60); assert(g_propLifetimes.empty()); WritePtr(a+0x188,0); }
     WritePtr(a,g_gameModuleBase+0x209ff40); WritePtr(c+0x108,3); CpuPropProducerHook(c,1.f/60); assert(g_propLifetimes.empty());
     WritePtr(c+0x108,0); WritePtr(c+0x100,g+16); CpuPropProducerHook(c,1.f/60); assert(g_propLifetimes.empty());
     WritePtr(c+0x100,g); WritePtr(uintptr_t(wrapper),g_gameModuleBase+0x210f820); CpuPropProducerHook(c,1.f/60); assert(g_propLifetimes.empty());
     WritePtr(uintptr_t(wrapper),g_gameModuleBase+0x21cd380);
     g_inCpuRenderScope=false; g_renderCpuSnapshot.reset(); ResetCpuInterpolation(); g_propLifetimes.clear();
     g_cpuTouch=nullptr; g_cpuPaletteTouch=nullptr; g_cpuTransformReadOriginal=nullptr; g_cpuFamiliesOriginal=nullptr;
-    g_cpuPropProducerOriginal=nullptr; g_cpuPropActorDtorOriginal=nullptr; g_cpuPropComponentDtorOriginal=nullptr;
-    g_cpuTrafficLightDtorOriginal=nullptr; g_cpuRoadSignDtorOriginal=nullptr;
+    g_cpuPropProducerOriginal=nullptr; g_cpuActorDtorOriginal=nullptr; g_cpuPropComponentDtorOriginal=nullptr;
     g_gameModuleBase=savedBase; g_callbackData=savedData; g_subsystem.store(savedSubsystem);
+    g_cpuInterpolationHooksInstalled.store(installed); g_presentationActive.store(active); g_highFpsPresentationEnabled.store(pipeline);
+    assert(VirtualFree(image,0,MEM_RELEASE));
+}
+static unsigned characterDtorCalls=0;
+static void __fastcall CharacterDtor(uintptr_t actor)
+{ assert(!g_characterLifetimes.count(actor)); ++characterDtorCalls; }
+static void CheckCharacters()
+{
+    const auto savedBase=g_gameModuleBase,savedData=g_callbackData,savedSubsystem=g_subsystem.load();
+    const bool installed=g_cpuInterpolationHooksInstalled.exchange(true),active=g_presentationActive.exchange(true),pipeline=g_highFpsPresentationEnabled.exchange(true);
+    auto* image=static_cast<uint8_t*>(VirtualAlloc(nullptr,0x26dd000,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
+    assert(image); g_gameModuleBase=uintptr_t(image); g_callbackData=g_gameModuleBase+0x1000; g_subsystem.store(g_gameModuleBase+0x10000);
+    ResetCpuInterpolation(); g_vehicleLifetimes.clear(); g_propLifetimes.clear(); g_characterLifetimes.clear(); g_cpuBootstrappedRegistry=0;
+    uint8_t actor[0x600]{},component[0x20]{},binding[0xc8]{},graphics[0x70]{},entry[0x20]{},owner[0x38]{},packet[0x100]{};
+    const uintptr_t a=uintptr_t(actor),c=uintptr_t(component),b=uintptr_t(binding),g=uintptr_t(graphics);
+    uintptr_t entries[]={uintptr_t(entry)};
+    WritePtr(a,g_gameModuleBase+0x2097be0); WritePtr(a+8,88); WritePtr(a+0x190,g); WritePtr(a+0x3e0,3); WritePtr(c+0x18,a);
+    WritePtr(b,g_gameModuleBase+0x205db40); WritePtr(b+0xa0,a);
+    WritePtr(g,g_gameModuleBase+0x1ff24a0); WritePtr(g+0x18,a); WritePtr(g+0x20,a);
+    WritePtr(g+0x60,uintptr_t(entries)); WritePtr(g+0x68,1); WritePtr(uintptr_t(entry)+0x18,uintptr_t(owner));
+    WritePtr(uintptr_t(owner)+0x28,transformHandle); WritePtr(uintptr_t(owner)+0x30,transformHandle);
+    WritePtr(uintptr_t(packet)+8,transformHandle); WritePtr(uintptr_t(packet)+0x18,transformHandle);
+    alignas(16) NativeTransformResource pose{}; pose.matrix[0]=pose.matrix[5]=pose.matrix[10]=pose.matrix[15]=1;
+    pose.matrix[12]=2000; memset(pose.header,0xa5,16);
+    Table transformTable{uintptr_t(&pose)},packetTable{uintptr_t(packet)};
+    transformTable.Bind(g_gameModuleBase+0x26db030); packetTable.Bind(g_gameModuleBase+0x26da1c0);
+    CpuBoneMatrix bone; bone.values[0]=bone.values[5]=bone.values[10]=bone.values[15]=1;
+    CpuPaletteResource palette{0x1234,uintptr_t(&bone),1,1}; Table paletteTable{uintptr_t(&palette)};
+    paletteTable.Bind(g_gameModuleBase+CpuPaletteRootRva); g_cpuPaletteTouch=TouchPalette;
+    g_cpuTouch=Touch; g_cpuTransformReadOriginal=Read; g_cpuFamiliesOriginal=NoFamilies;
+    g_cpuCharacterProducerOriginal=Producer; g_cpuActorDtorOriginal=CharacterDtor;
+    CpuCharacterProducerHook(c,1.f/60); assert(g_characterLifetimes.size()==1);
+    Clock(600,600,.5); CaptureCpuFrame();
+    assert(g_pendingCpuSnapshot->transforms.size()==1 && !g_pendingCpuSnapshot->transforms[0].blended);
+    // The root moves once per physics tick while native skinning and body yaw keep
+    // advancing between ticks. The root interpolates; the palette stays native.
+    pose.matrix[12]+=6; const NativeTransformResource endpoint=pose;
+    for (unsigned i=1;i<=3;++i)
+    {
+        const double phase=.25*i;
+        bone.values[12]=float(i); pose.matrix[0]=float(std::cos(.01*i)); pose.matrix[1]=float(std::sin(.01*i));
+        pose.matrix[4]=-pose.matrix[1]; pose.matrix[5]=pose.matrix[0];
+        Clock(600+i,601,phase); CaptureCpuFrame(); g_inCpuRenderScope=true; CpuFamiliesHook(0);
+        assert(g_pendingCpuSnapshot->palettes.empty());
+        const auto source=CpuReadForWriter(g_gameModuleBase+0x26db030,&transformHandle,g_gameModuleBase+0x170039a);
+        assert(source!=uintptr_t(&pose));
+        float world[16]; assert(NativeTransformToWorldMatrix(*reinterpret_cast<const NativeTransformResource*>(source),world));
+        assert(std::fabs(WorldMatrixPosition(world,0)-(2000+6*phase))<.002);
+        assert(pose.matrix[12]==endpoint.matrix[12] && !memcmp(pose.header,endpoint.header,16));
+        assert(ResolveCpuPaletteSource(g_gameModuleBase+CpuPaletteRootRva,&transformHandle,0x100000)==uintptr_t(&palette));
+    }
+    // A root moved by animation advances between physics ticks and needs no blend.
+    const auto Delivered=[&]{ CaptureCpuFrame(); CpuFamiliesHook(0); return CpuReadForWriter(g_gameModuleBase+0x26db030,&transformHandle,g_gameModuleBase+0x170039a); };
+    Clock(610,601,.9); assert(Delivered()!=uintptr_t(&pose));
+    pose.matrix[12]+=.02f; Clock(611,601,.95); assert(Delivered()==uintptr_t(&pose));
+    pose.matrix[12]+=.02f; Clock(612,602,.1); assert(Delivered()==uintptr_t(&pose));
+    pose.matrix[12]+=.02f; Clock(613,602,.2); assert(Delivered()==uintptr_t(&pose));
+    // Tick-rate movement returns to interpolation once that motion has ended.
+    Clock(614,603,.1); assert(Delivered()==uintptr_t(&pose));
+    pose.matrix[12]+=.02f; Clock(615,604,.1); assert(Delivered()!=uintptr_t(&pose));
+    const auto historyId=g_pendingCpuSnapshot->transforms[0].poseIdentity;
+    // Attached and inactive characters stay outside the roster; re-entry reseeds.
+    WritePtr(a+0x188,b); WritePtr(b+0xa8,a+16); CpuCharacterProducerHook(c,1.f/60); assert(g_characterLifetimes.size()==1);
+    Clock(620,605,.5); CaptureCpuFrame(); assert(g_pendingCpuSnapshot->transforms.empty() && g_characterLifetimes.empty());
+    CpuCharacterProducerHook(c,1.f/60); assert(g_characterLifetimes.empty());
+    WritePtr(b+0xa8,0); CpuCharacterProducerHook(c,1.f/60); assert(g_characterLifetimes.size()==1);
+    Clock(621,606,.5); CaptureCpuFrame();
+    assert(!g_pendingCpuSnapshot->transforms[0].blended && g_pendingCpuSnapshot->transforms[0].poseIdentity!=historyId);
+    WritePtr(a+0x3e0,2); Clock(622,607,.5); CaptureCpuFrame(); assert(g_pendingCpuSnapshot->transforms.empty() && g_characterLifetimes.empty());
+    CpuCharacterProducerHook(c,1.f/60); assert(g_characterLifetimes.empty());
+    WritePtr(a+0x3e0,3); WritePtr(a+0x188,0); CpuCharacterProducerHook(c,1.f/60); assert(g_characterLifetimes.size()==1);
+    // Recycled actor identity, foreign types and teardown.
+    const auto revision=g_characterLifetimes.at(a).revision;
+    WritePtr(a+8,89); CpuCharacterProducerHook(c,1.f/60); assert(g_characterLifetimes.at(a).actorId==89 && g_characterLifetimes.at(a).revision!=revision);
+    characterDtorCalls=0; CpuActorDtorHook(a); assert(g_characterLifetimes.empty() && characterDtorCalls==1);
+    WritePtr(a+0x190,0); CpuCharacterProducerHook(c,1.f/60); assert(g_characterLifetimes.empty()); WritePtr(a+0x190,g);
+    g_presentationActive.store(false); CpuCharacterProducerHook(c,1.f/60); assert(g_characterLifetimes.empty()); g_presentationActive.store(true);
+    for (uintptr_t type:{uintptr_t(0x20aa870),uintptr_t(0x20531f0),uintptr_t(0x20665d0)})
+    { WritePtr(a,g_gameModuleBase+type); CpuCharacterProducerHook(c,1.f/60); assert(g_characterLifetimes.empty()); }
+    g_inCpuRenderScope=false; g_renderCpuSnapshot.reset(); ResetCpuInterpolation(); g_characterLifetimes.clear();
+    g_cpuTouch=nullptr; g_cpuPaletteTouch=nullptr; g_cpuTransformReadOriginal=nullptr; g_cpuFamiliesOriginal=nullptr;
+    g_cpuCharacterProducerOriginal=nullptr; g_cpuActorDtorOriginal=nullptr;
+    g_gameModuleBase=savedBase; g_callbackData=savedData; g_subsystem.store(savedSubsystem);
+    g_cpuInterpolationHooksInstalled.store(installed); g_presentationActive.store(active); g_highFpsPresentationEnabled.store(pipeline);
+    assert(VirtualFree(image,0,MEM_RELEASE));
+}
+// Independent copy of the native Kochanek-Bartels evaluation, duplicated end keys
+// and uniform key times included, to test the first key's analytic weight.
+static std::array<double,3> RibbonSpline(const std::vector<std::array<float,3>>& keys,double t,double tension,double continuity,double bias)
+{
+    const int n=int(keys.size()); const double x=t*(n-1);
+    const int i=std::min(int(x),n-2); const double s=x-i;
+    const auto key=[&](int k){ return keys[std::clamp(k,0,n-1)]; };
+    const auto time=[&](int k){ return double(std::clamp(k,0,n-1)); };
+    const double out=(2/(time(i+1)-time(i-1)))*.5*(1-tension),in=(2/(time(i+2)-time(i)))*.5*(1-tension);
+    std::array<double,3> result{};
+    for (int a=0;a<3;++a)
+    {
+        const double p=key(i-1)[a],p0=key(i)[a],p1=key(i+1)[a],p2=key(i+2)[a];
+        const double t0=(p0-p)*out*(1+continuity)*(1+bias)+(p1-p0)*out*(1-continuity)*(1-bias);
+        const double t1=(p2-p1)*in*(1+continuity)*(1-bias)+(p1-p0)*in*(1-continuity)*(1+bias);
+        const double s2=s*s,s3=s2*s;
+        result[a]=(2*s3-3*s2+1)*p0+(s3-2*s2+s)*t0+(-2*s3+3*s2)*p1+(s3-s2)*t1;
+    }
+    return result;
+}
+static unsigned ribbonBuilds=0;
+static uintptr_t __fastcall RibbonBuild(uintptr_t,uintptr_t,uintptr_t,uintptr_t,uintptr_t) { ++ribbonBuilds; return 0x77; }
+static void CheckRibbon()
+{
+    const auto savedBase=g_gameModuleBase;
+    const bool installed=g_cpuInterpolationHooksInstalled.exchange(true),active=g_presentationActive.exchange(true),pipeline=g_highFpsPresentationEnabled.exchange(true);
+    auto* image=static_cast<uint8_t*>(VirtualAlloc(nullptr,0x26dd000,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
+    assert(image); g_gameModuleBase=uintptr_t(image); ResetCpuInterpolation();
+    g_cpuRibbonBuilds={}; g_cpuRibbonBuildOriginal=RibbonBuild; g_cpuTransformReadOriginal=Read;
+    assert(CpuRibbonBuildHook(0x1000,0,256,0,0)==0x77 && ribbonBuilds==1 && CpuRibbonBuildHook(0x1000,0,128,0,0)==0x77);
+    assert(g_cpuRibbonBuilds.count==1 && g_cpuRibbonBuilds.segments[0]==128);
+    g_presentationActive.store(false); CpuRibbonBuildHook(0x1800,0,256,0,0); assert(g_cpuRibbonBuilds.count==1); g_presentationActive.store(true);
+    for (uintptr_t i=0;i<8;++i) CpuObserveRibbonBuild(0x2000+i,256);
+    assert(g_cpuRibbonBuilds.count==CpuRibbonBuilds::capacity); g_cpuRibbonBuilds={};
+    constexpr uint32_t segments=256;
+    const double delta[3]={-.5,.4,.02};
+    for (const auto& shape:{std::array<float,3>{0,0,0},std::array<float,3>{.25f,-.1f,.1f}})
+    {
+        // Keys run from the anchor outward; rings run from the far key back to it.
+        std::vector<std::array<float,3>> keys;
+        for (int k=0;k<11;++k) keys.push_back({100.f+k*35.f,200.f-k*(25.f+k),30.f+k*.5f});
+        auto moved=keys; for (int a=0;a<3;++a) moved[0][a]+=float(delta[a]);
+        std::vector<CpuRibbonVertex> native(size_t(segments)*6);
+        const auto ring=[&](const std::vector<std::array<float,3>>& spline,uint32_t index)
+        { return RibbonSpline(spline,1-double(index)/segments,shape[0],shape[1],shape[2]); };
+        for (uint32_t quad=0;quad<segments;++quad)
+            for (unsigned v=0;v<6;++v)
+            {
+                const bool ringEnd=v==1 || v==4 || v==5;
+                const auto center=ring(keys,quad+ringEnd);
+                auto& vertex=native[size_t(quad)*6+v];
+                for (int a=0;a<3;++a) vertex.position[a]=float(center[a])+(v==2 || v==1 ? .2f : -.2f);
+                vertex.attributes[0]=quad*6+v;
+            }
+        const auto snapshot=native;
+        alignas(16) uint8_t mesh[0x60]{},ribbon[0x120]{};
+        WritePtr(uintptr_t(mesh)+8,uintptr_t(native.data())); WritePtr(uintptr_t(mesh)+0x10,uint32_t(native.size())); mesh[0x4d]=1;
+        Table table{uintptr_t(mesh)}; const uintptr_t root=g_gameModuleBase+CpuRibbonRootRva; table.Bind(root);
+        WritePtr(uintptr_t(ribbon),transformHandle); ribbon[8]=1;
+        WritePtr(uintptr_t(ribbon)+0x78,uintptr_t(keys.data())); WritePtr(uintptr_t(ribbon)+0x80,uint32_t(keys.size()));
+        memcpy(ribbon+0x100,shape.data(),12);
+        CpuVehicleRootSample car; car.blended=true; car.world[15]=car.presented[15]=1;
+        for (int a=0;a<3;++a) { car.world[12+a]=keys[0][a]-1; car.presented[12+a]=float(double(car.world[12+a])+delta[a]); }
+        const uintptr_t actor=0x5000;
+        CpuRibbonBuilds builds; builds.count=1; builds.ribbon[0]=uintptr_t(ribbon); builds.segments[0]=segments;
+        auto frame=std::make_shared<CpuPresentationSnapshot>();
+        frame->vehicleRoots.emplace(actor,car);
+        CaptureCpuRibbons(*frame,builds);
+        assert(frame->ribbons.size()==1);
+        const auto& sample=frame->ribbons[0];
+        const auto* presented=frame->ribbonVertices.data()+sample.offset;
+        assert(!memcmp(native.data(),snapshot.data(),native.size()*sizeof(CpuRibbonVertex)));
+        assert(sample.unchanged>0 && sample.unchanged<sample.count && !memcmp(presented,native.data(),size_t(sample.unchanged)*sizeof(CpuRibbonVertex)));
+        for (uint32_t quad=0;quad<segments;++quad)
+            for (unsigned v=0;v<6;++v)
+            {
+                const bool ringEnd=v==1 || v==4 || v==5;
+                const auto from=ring(keys,quad+ringEnd),to=ring(moved,quad+ringEnd);
+                const auto& out=presented[size_t(quad)*6+v];
+                for (int a=0;a<3;++a)
+                    assert(std::fabs(double(out.position[a])-double(native[size_t(quad)*6+v].position[a])-(to[a]-from[a]))<.0005);
+                assert(out.attributes[0]==quad*6+v);
+            }
+        // The anchor end follows the presented vehicle exactly; the far end stays.
+        for (int a=0;a<3;++a) assert(std::fabs(presented[sample.count-1].position[a]-native[sample.count-1].position[a]-delta[a])<.0005);
+        // Private delivery: exact caller and native identity only.
+        g_renderCpuSnapshot=frame; g_inCpuRenderScope=true; frame->epoch=g_cpuPresentationEpoch.load();
+        const uintptr_t reader=g_gameModuleBase+0x16f9dbe;
+        const auto input=CpuReadForWriter(root,&transformHandle,reader);
+        assert(input!=uintptr_t(mesh));
+        uintptr_t vertices=0; memcpy(&vertices,reinterpret_cast<const void*>(input+8),8);
+        assert(vertices==uintptr_t(presented) && !memcmp(reinterpret_cast<const void*>(input+0x10),mesh+0x10,0x50));
+        assert(CpuReadForWriter(root,&transformHandle,g_gameModuleBase+0x1234)==uintptr_t(mesh));
+        assert(CpuReadForWriter(g_gameModuleBase+0x26db030,&transformHandle,reader)==CpuNativeRead(g_gameModuleBase+0x26db030,&transformHandle));
+        native[0].position[0]+=1; assert(CpuReadForWriter(root,&transformHandle,reader)==uintptr_t(mesh)); native[0].position[0]-=1;
+        assert(CpuReadForWriter(root,&transformHandle,reader)==input);
+        WritePtr(uintptr_t(mesh)+0x10,uint32_t(native.size()-6)); assert(CpuReadForWriter(root,&transformHandle,reader)==uintptr_t(mesh));
+        WritePtr(uintptr_t(mesh)+0x10,uint32_t(native.size()));
+        g_inCpuRenderScope=false; assert(CpuReadForWriter(root,&transformHandle,reader)==uintptr_t(mesh));
+        g_renderCpuSnapshot.reset();
+        // Unsupported inputs leave the native mesh in place.
+        const auto Captures=[&](bool withCar=true)
+        {
+            auto other=std::make_shared<CpuPresentationSnapshot>();
+            if (withCar) other->vehicleRoots.emplace(actor,car);
+            CaptureCpuRibbons(*other,builds); return other->ribbons.size();
+        };
+        assert(Captures()==1 && !Captures(false));
+        car.blended=false; assert(!Captures()); car.blended=true;
+        keys[0][0]+=100; assert(!Captures()); keys[0][0]-=100;
+        WritePtr(uintptr_t(ribbon)+0x80,uint32_t(2)); assert(!Captures()); WritePtr(uintptr_t(ribbon)+0x80,uint32_t(keys.size()));
+        ribbon[8]=0; assert(!Captures()); ribbon[8]=1;
+        mesh[0x4d]=0; assert(!Captures()); mesh[0x4d]=1;
+        builds.segments[0]=segments-1; assert(!Captures()); builds.segments[0]=segments;
+        // A stationary anchor leaves the native mesh correct.
+        const auto moving=car; memcpy(car.presented,car.world,sizeof(car.world)); assert(!Captures()); car=moving;
+        // The anchor is the vehicle nearest the first key, not any blended vehicle in range.
+        CpuVehicleRootSample neighbour=car; neighbour.world[12]+=3; neighbour.presented[12]+=5;
+        const auto Crowded=[&]
+        {
+            auto crowded=std::make_shared<CpuPresentationSnapshot>();
+            crowded->vehicleRoots.emplace(actor,car); crowded->vehicleRoots.emplace(actor+1,neighbour);
+            CaptureCpuRibbons(*crowded,builds); return crowded;
+        };
+        const auto crowded=Crowded(); assert(crowded->ribbons.size()==1);
+        const auto& nearEnd=crowded->ribbonVertices[size_t(crowded->ribbons[0].offset)+crowded->ribbons[0].count-1];
+        for (int a=0;a<3;++a) assert(std::fabs(nearEnd.position[a]-native[native.size()-1].position[a]-delta[a])<.0005);
+        car.blended=false; assert(Crowded()->ribbons.empty()); car.blended=true;
+        assert(Captures()==1);
+    }
+    // Recycled snapshots keep arena capacity and drop every ribbon sample.
+    CpuPresentationSnapshot recycled; recycled.ribbonVertices.resize(8); recycled.ribbons.emplace_back(); recycled.Recycle();
+    assert(recycled.ribbons.empty() && recycled.ribbonVertices.empty() && recycled.ribbonVertices.capacity()>=8);
+    g_cpuRibbonBuilds={}; g_cpuRibbonBuildOriginal=nullptr; g_cpuTransformReadOriginal=nullptr; ResetCpuInterpolation();
+    g_gameModuleBase=savedBase;
     g_cpuInterpolationHooksInstalled.store(installed); g_presentationActive.store(active); g_highFpsPresentationEnabled.store(pipeline);
     assert(VirtualFree(image,0,MEM_RELEASE));
 }
 static void Check()
 {
-    CheckRates(); CheckNativePoseConversion(); CheckSourceStub(); CheckSourceStub(true); CheckBindingAndHandoff(); CheckVehicleLifetimes(); CheckWheelResources(); CheckSuspensionCapture(); CheckLooseProps();
+    CheckRates(); CheckNativePoseConversion(); CheckSourceStub(); CheckSourceStub(true); CheckReadSiteStub(); CheckBindingAndHandoff(); CheckVehicleLifetimes(); CheckWheelResources(); CheckSuspensionCapture(); CheckLooseProps(); CheckCharacters(); CheckRibbon();
     printf("CPU interpolation: player/driver hierarchy, wheel/driver palettes, COW refresh, private poses, source ABI, generations and worker handoff PASS\n");
 }
 }
